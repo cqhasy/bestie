@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "id": "bestie.example-local-store",
+  "version": "1.0.0",
+  "contributions": [{"id": "records", "interface": "store.v1"}]
+}

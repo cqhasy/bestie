@@ -1,0 +1,160 @@
+#pragma once
+
+#include <QJsonObject>
+#include <bestie/plugin/runtime.hpp>
+#include <QImage>
+#include <QJsonArray>
+#include <QObject>
+#include <QString>
+
+class QPainter;
+
+namespace bestie::starter {
+
+// Exact bindings are checked before a runtime ticket is issued. Imported
+// archives never provide native code to this compiled-in catalog.
+class Catalog {
+public:
+    Catalog(plugin::Registry&, plugin::Runtime&);
+    struct PluginInfo {
+        plugin::InstalledPackage installed;
+        QString name, group, description;
+        std::vector<plugin::Binding> bindings;
+        bool builtin{}, running{};
+    };
+    void bootstrap();
+    [[nodiscard]] std::vector<PluginInfo> inventory() const;
+    [[nodiscard]] QStringList stopImpact(const plugin::Package&) const;
+    void setEnabled(const plugin::Package&, bool enabled);
+    plugin::Package importArchive(std::span<const std::byte>);
+    bool uninstallArchive(const plugin::Package&);
+    [[nodiscard]] std::optional<plugin::Runtime::Ticket> bound(std::string_view slot) const;
+private:
+    plugin::Registry& registry_;
+    plugin::Runtime& runtime_;
+};
+
+class JsonStore {
+public:
+    explicit JsonStore(QString file);
+    [[nodiscard]] QJsonArray read() const;
+    void append(const QString& input, const QString& reply) const;
+private:
+    QString file_;
+};
+
+class CodexBridge : public QObject {
+public:
+    using Reply = std::function<void(QString, QString)>; // body, error
+    using Delta = std::function<void(const QString&)>; // confirmed reply text, in order
+    using ScreenResult = std::function<void(QByteArray)>; // approved JPEG, or empty for denial/unavailable
+    using ObserveScreen = std::function<void(ScreenResult)>;
+    explicit CodexBridge(QObject* parent = nullptr);
+    ~CodexBridge() override;
+    void start(QString executable, QString scratch, QString input, QJsonArray recent, Reply finish, QByteArray approvedImage = {}, Delta delta = {},
+               ObserveScreen observeScreen = {}, bool voiceInput = false);
+    void stop();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class LocalModel : public QObject {
+public:
+    using Reply = CodexBridge::Reply;
+    explicit LocalModel(QObject* parent = nullptr);
+    ~LocalModel() override;
+    void start(QString executable, QString model, QString scratch, QString input, QJsonArray recent, Reply reply, CodexBridge::Delta delta = {}, bool voiceInput = false);
+    void stop();
+    void shutdown();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class VoiceStudio : public QObject {
+public:
+    using Status = std::function<void(QString, bool)>; // status, audible
+    explicit VoiceStudio(QObject* parent = nullptr);
+    ~VoiceStudio() override;
+    using Voices = std::function<void(QJsonArray, QString)>;
+    void list(Voices);
+    void begin(QString profile, Status status);
+    bool enqueue(QString clause); // true once accepted into the TTS queue
+    void end(); // No more clauses; drain the remaining PCM.
+    [[nodiscard]] bool hasPendingAudio() const;
+    void speak(const QString& body, const QString& profile, Status status);
+    void stop();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class Dictation : public QObject {
+public:
+    using Result = std::function<void(QString text, QString error)>;
+    explicit Dictation(QObject* parent = nullptr);
+    ~Dictation() override;
+    enum class Phase { listening, speech, transcribing };
+    using Capture = std::function<void(QString text, QString error, bool recoverable)>;
+    using Models = std::function<void(QJsonArray, QString)>;
+    void listModels(Models);
+    static bool speechDetectionAvailable();
+    static QString preferredModel(const QJsonArray& models);
+    using LocalDecode = std::function<void(QByteArray pcm, Result)>;
+    void listen(Capture result, std::function<void()> permissionDenied, std::function<void(Phase)> phase,
+                QString model, LocalDecode local = {});
+    void recognizePcm(QByteArray pcm16kMono, Result result, QString model = {});
+    // Diagnostic: inject synthesized PCM on the same endpoint and socket path, without mic access.
+    void simulateTurn(QByteArray pcm16kMono, Capture result, std::function<void(Phase)> phase, LocalDecode local = {});
+    void stop();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Independent ASR adapter, backed only by the fixed executable beside Bestie.
+// The caller keeps the worker warm between turns and stops it on scope teardown.
+class SenseVoice : public QObject {
+public:
+    explicit SenseVoice(QString modelDir, QObject* parent = nullptr);
+    ~SenseVoice() override;
+    [[nodiscard]] bool workerAvailable() const;
+    [[nodiscard]] bool modelPresent() const;
+    void decode(QByteArray pcm, Dictation::Result);
+    void stop();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class SpeechTurn {
+public:
+    using Submit = std::function<bool(QString)>;
+    void append(const QString& delta, const Submit& submit);
+    void finish(const Submit& submit);
+    [[nodiscard]] bool committed() const { return committed_; }
+    [[nodiscard]] bool mayFallback(bool hasLocalModel, bool hasScreenAttachment) const {
+        return hasLocalModel && !hasScreenAttachment && !committed_;
+    }
+    [[nodiscard]] const QString& spokenPrefix() const { return spokenPrefix_; }
+private:
+    QString pending_, spokenPrefix_;
+    qsizetype acceptedLength_{};
+    bool firstLine_ = true, committed_ = false;
+    void drain(bool final, const Submit& submit);
+};
+QStringList speechClauses(QString text);
+
+struct Pose { qreal head{}, shoulder{}, elbow{}, eyes{}, blink{}, mouth{}; };
+enum class AvatarAction { neutral, greet, think, speaking };
+Pose motion(AvatarAction action, qreal seconds);
+std::optional<AvatarAction> parseAvatarAction(const QJsonObject& command);
+std::optional<AvatarAction> takeAvatarCue(QString& body);
+void drawAvatar(QPainter& painter, const Pose& pose);
+enum class SystemPermission { microphone, screen };
+bool openPrivacySettings(SystemPermission permission);
+QImage captureScreenAt(int displayIndex, QString& error, bool& permissionDenied);
+bool openComputerUseHandoff();
+
+} // namespace bestie::starter

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "bestie.example-memory",
+  "version": "1.0.0",
+  "contributions": [
+    {
+      "id": "memory",
+      "interface": "memory.v1",
+      "requires": [{"slot": "store", "interface": "store.v1"}]
+    }
+  ]
+}
