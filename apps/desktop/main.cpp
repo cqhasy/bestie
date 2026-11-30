@@ -3,6 +3,7 @@
 #include "plugin_page.hpp"
 
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QCloseEvent>
 #ifdef BESTIE_DESKTOP_SURFACE_TEST
 #include <QMouseEvent>
@@ -18,7 +19,7 @@
 #include <QPointer>
 #include <QWidget>
 #include <QApplication>
-#include <QBuffer>
+#include <QScrollArea>
 #include <QComboBox>
 #include <QFileInfo>
 #include <QSettings>
@@ -32,6 +33,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QAbstractButton>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -72,7 +74,7 @@ public:
         tabs_ = new QTabWidget; preferenceLayout->addWidget(tabs_);
         auto* general = new QWidget; general->setObjectName("generalSettings");
         auto* generalLayout = new QVBoxLayout(general);
-        auto* description = new QLabel("Codex 使用本机 CLI 配置，可能请求远程模型。\n截图只在另行确认后发送；本机模型不会启动 Codex。");
+        auto* description = new QLabel("Codex 使用本机 CLI 配置，可能请求远程模型。\n本机模式不会启动 Codex；图像发送可在下方单独设置。");
         description->setWordWrap(true); generalLayout->addWidget(description);
         auto* config = new QFormLayout;
         config->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
@@ -104,7 +106,7 @@ public:
             const auto path = QFileDialog::getOpenFileName(this, "选择可信的 Codex CLI 可执行文件", cli_->text());
             if (!path.isEmpty()) cli_->setText(path);
         });
-        connect(cli_, &QLineEdit::textChanged, this, [this] { approved_ = false; if (busy_) stopTurn(); });
+        connect(cli_, &QLineEdit::textChanged, this, [this] { approved_ = false; if (busy_ || capabilityDecline_) stopTurn(); });
         connect(cli_, &QLineEdit::editingFinished, this, [this] { settings_.setValue("codexExecutable", cli_->text().trimmed()); });
         auto* voiceRow = new QHBoxLayout;
         profile_ = new QComboBox; profile_->addItem("不朗读", QString()); voiceRow->addWidget(profile_, 1);
@@ -135,9 +137,29 @@ public:
             if (!busy_ && !recording_) playText("你好，我是岚。很高兴见到你。", serial_);
         });
         config->addRow("", history_ = new QCheckBox("把最多 3 轮本地对话片段交给 Codex"));
-        mode_ = new QComboBox; mode_->addItems({"Codex · CLI 配置（失败转本机）", "仅本机 · llama.cpp"});
+        mode_ = new QComboBox; mode_->addItems({"Codex · 统一对话与任务", "仅本机 · llama.cpp"});
         mode_->setCurrentIndex(settings_.value("localMode", !QFileInfo(cli_->text()).isExecutable()).toBool() ? 1 : 0);
         config->addRow("回复模式", mode_);
+        localFallback_ = new QCheckBox("Codex 在回复或执行前失败时，允许用本机模型答复");
+        localFallback_->setObjectName("allowLocalFallback");
+        localFallback_->setChecked(settings_.value("allowLocalFallback", false).toBool());
+        config->addRow("可选回退", localFallback_);
+        connect(localFallback_, &QCheckBox::toggled, this, [this](bool enabled) {
+            settings_.setValue("allowLocalFallback", enabled);
+        });
+#if defined(Q_OS_MACOS) || defined(BESTIE_DESKTOP_SURFACE_TEST)
+        automaticScreen_ = new QCheckBox("允许 Codex 按本轮请求自动查看当前窗口一次");
+        automaticScreen_->setObjectName("automaticScreenObservation");
+        automaticScreen_->setChecked(settings_.value("automaticScreenObservation", false).toBool());
+        config->addRow("屏幕观察", automaticScreen_);
+        auto* screenHint = new QLabel("只在你明确要求看屏时使用，图像会交给 CLI 配置的模型（可能是远程）；不保存截图。Bestie 在最前面时看它后面的首个普通窗口。关闭后恢复预览和逐次确认。");
+        screenHint->setWordWrap(true);
+        config->addRow(screenHint);
+        connect(automaticScreen_, &QCheckBox::toggled, this, [this](bool enabled) {
+            settings_.setValue("automaticScreenObservation", enabled);
+            if (!enabled && pendingCapability_ == "screen") declineCapability();
+        });
+#endif
         connect(mode_, &QComboBox::currentIndexChanged, this, [this] { settings_.setValue("localMode", onlyLocal()); stopTurn(); });
         auto* offlineRow = new QHBoxLayout;
         auto* offline = new QPushButton("选择本地模型…"); offlineRow->addWidget(offline);
@@ -184,7 +206,9 @@ public:
         auto* tools = new QMenu(more);
         tools->addAction("朗读上条", this, [this] { if (!busy_) speakLast(serial_); });
         tools->addAction("看屏幕 · 本机预览", this, [this] { previewScreen(); });
-        tools->addAction("Computer Use · 外部交接", this, [this] { computerHandoff(); });
+#ifdef Q_OS_MACOS
+        tools->addAction("打开屏幕录制设置…", this, [this] { openPermissionSettings(st::SystemPermission::screen, this); });
+#endif
         tools->addSeparator();
         tools->addAction("退出 Bestie", qApp, &QCoreApplication::quit);
         more->setMenu(tools);
@@ -232,8 +256,36 @@ public:
         requestScreen(serial_, *catalog_.bound("screen"), *catalog_.bound("codex"), std::move(reply));
     }
     void testCancel() { stopTurn(); }
+    void testManualLocalPreview() { mode_->setCurrentIndex(1); previewScreen(); }
     void testRefreshBindings() { updateBindings(); }
+    void testAppConsent(st::CodexBridge::AppResult reply, QString app = "Calculator") {
+        mode_->setCurrentIndex(0);
+        approved_ = busy_ = true;
+        requestAppLaunch(serial_, *catalog_.bound("computer"), *catalog_.bound("codex"), app, std::move(reply));
+    }
+    void testDiagnosticConsent(std::function<void(QString)> reply) {
+        mode_->setCurrentIndex(0);
+        approved_ = busy_ = true;
+        requestDiagnostic(serial_, *catalog_.bound("diagnostic"), *catalog_.bound("codex"), st::Diagnostic::disk, std::move(reply));
+    }
+    void testBrowserNavigation(const bp::Runtime::Ticket& capability, QUrl url, st::CodexBridge::AppResult reply) {
+        mode_->setCurrentIndex(0);
+        approved_ = busy_ = true;
+        requestBrowserNavigation(serial_, capability, *catalog_.bound("codex"), std::move(url), std::move(reply));
+    }
+    void testMarkdownConsent(const bp::Runtime::Ticket& capability, QString name, std::function<void(QString)> reply) {
+        mode_->setCurrentIndex(0);
+        approved_ = busy_ = true;
+        requestDesktopMarkdown(serial_, capability, *catalog_.bound("codex"), std::move(name), "# 合成标题\n合成故事。\n", std::move(reply));
+    }
+    QUrl syntheticOpenedUrl;
+    int syntheticAppLaunches{};
+    bool delaySyntheticLaunch{};
+    std::function<void()> pendingSyntheticLaunch;
     int syntheticCaptures{};
+    bool delaySyntheticCapture{};
+    QString syntheticCaptureError;
+    std::function<void()> pendingSyntheticCapture;
 #endif
     ~Desktop() override {
         stopTurn();
@@ -241,7 +293,7 @@ public:
     }
 private:
     void closeEvent(QCloseEvent* event) override {
-        if (voiceSession_ || busy_) stopTurn();
+        if (voiceSession_ || busy_ || capabilityDecline_) stopTurn();
         if (!tray_ && !pet_.isVisible() && !preferences_.isVisible()) openSettings(1);
         QWidget::closeEvent(event);
     }
@@ -301,7 +353,7 @@ private:
         else if (started_ && !pet_.isVisible() && !settings_.value("petHidden").toBool()) showPet(false);
         const bool voice = catalog_.bound("voice").has_value();
         if (!voice) voiceState_->setText("VoiceStudio 插件已停用");
-        armCleanup("codex", [this] { codex_.stop(); cancelUi("codex"); approved_ = false; });
+        armCleanup("codex", [this] { codex_.stop(); shell_.stop(); cancelUi("codex"); approved_ = false; });
         armCleanup("voice", [this] {
             voice_.stop(); playing_ = false;
             if (!usingSenseVoice_) endVoiceSession();
@@ -314,7 +366,20 @@ private:
         });
         armCleanup("offline", [this] { localModel_.shutdown(); cancelUi("offline"); });
         armCleanup("screen", [this] {
-            if (screenConsent_) screenConsent_->reject(); // Return denial; do not end the voice session.
+            if (pendingCapability_ == "screen") declineCapability();
+        });
+        armCleanup("computer", [this] {
+            if (pendingCapability_ == "computer") declineCapability();
+        });
+        armCleanup("shell", [this] {
+            shell_.stop();
+            if (pendingCapability_ == "shell") declineCapability();
+        });
+        armCleanup("markdown", [this] {
+            if (pendingCapability_ == "markdown") declineCapability();
+        });
+        armCleanup("diagnostic", [this] {
+            if (pendingCapability_ == "diagnostic") declineCapability();
         });
         if (!voice) asrModels_ = {};
         updateAsrChoices();
@@ -322,14 +387,168 @@ private:
     }
     void cancelUi(std::string_view source) {
         if (turnSlot_ != source) return;
-        ++serial_; busy_ = false; turnSlot_ = {}; dismissScreenConsent(); voice_.stop(); playing_ = false; pet_.setAction(st::AvatarAction::neutral);
+        ++serial_; busy_ = false; turnSlot_ = {}; dismissCapability(); voice_.stop(); playing_ = false; pet_.setAction(st::AvatarAction::neutral);
         endVoiceSession(); status_->setText("回复插件已停用");
     }
-    void computerHandoff() {
-        if (!catalog_.bound("computer")) { status_->setText("请在设置中启用 Computer Use 交接插件"); return; }
-        if (onlyLocal()) { status_->setText("仅本机模式不打开外部 Computer Use"); return; }
-        if (QMessageBox::question(this, "外部交接", "Bestie 不直接执行 Computer Use。打开官方客户端或指引，由你手动发起？\n不会外发当前聊天或屏幕。") == QMessageBox::Yes)
-            status_->setText(st::openComputerUseHandoff() ? "请在 Codex 中单独发起任务并授权" : "无法打开官方指引");
+    void requestAppLaunch(quint64 id, bp::Runtime::Ticket computer, bp::Runtime::Ticket codex,
+                          QString query, st::CodexBridge::AppResult reply) {
+        const auto allowed = [this, id, computer, codex] {
+            return id == serial_ && busy_ && !onlyLocal() && approved_ &&
+                   runtime_.publish(computer, [] {}) && runtime_.publish(codex, [] {});
+        };
+        if (!allowed() || capabilityDecline_ || !st::validDesktopAppQuery(query)) { reply(false); return; }
+        QString error;
+#ifdef BESTIE_DESKTOP_SURFACE_TEST
+        const std::optional<st::DesktopApp> app = st::DesktopApp{query, "/Applications/Synthetic.app", "test.synthetic"};
+#else
+        const auto app = st::resolveDesktopApp(query, error);
+#endif
+        if (!app) { status_->setText(error); reply(false); return; }
+        pendingCapability_ = "computer";
+        capabilityDecline_ = [reply] { reply(false); };
+        const auto operation = ++capabilityOperation_;
+        const auto name = app->label;
+        status_->setText("正在打开" + name + "…");
+        QTimer::singleShot(8000, this, [this, operation] {
+            if (operation != capabilityOperation_) return;
+            status_->setText("系统未及时返回打开结果"); declineCapability();
+        });
+        const auto completed = [self = QPointer<Desktop>(this), allowed, operation, reply, name](bool launched) {
+            if (!self || self->capabilityOperation_ != operation || !allowed()) return;
+            self->dismissCapability();
+            self->status_->setText(launched ? "已打开" + name : "系统未能打开" + name);
+            reply(launched);
+        };
+#ifdef BESTIE_DESKTOP_SURFACE_TEST
+        ++syntheticAppLaunches;
+        if (delaySyntheticLaunch) pendingSyntheticLaunch = [completed] { completed(true); };
+        else completed(true);
+#else
+        st::launchDesktopApp(*app, completed);
+#endif
+    }
+    void requestBrowserNavigation(quint64 id, bp::Runtime::Ticket capability, bp::Runtime::Ticket codex,
+                                  QUrl target, st::CodexBridge::AppResult reply) {
+        if (id != serial_ || !busy_ || onlyLocal() || !approved_ || capabilityDecline_ ||
+            !runtime_.publish(codex, [] {})) { reply(false); return; }
+        bool opened = false;
+        if (!runtime_.publish(capability, [&] {
+#ifdef BESTIE_DESKTOP_SURFACE_TEST
+            if (st::browserNavigationUrl(target.toString(QUrl::FullyEncoded))) {
+                syntheticOpenedUrl = target;
+                opened = true;
+            }
+#else
+            opened = st::openDesktopWebPage(target);
+#endif
+        })) { reply(false); return; }
+        status_->setText(opened ? "系统已接收打开网页请求" : "系统未能打开网页");
+        reply(opened);
+    }
+    void requestShell(quint64 id, bp::Runtime::Ticket capability, bp::Runtime::Ticket codex,
+                      QString command, st::CodexShell::Result reply) {
+        const auto active = [this, id, capability, codex] {
+            return id == serial_ && busy_ && !onlyLocal() && approved_ &&
+                   runtime_.publish(capability, [] {}) && runtime_.publish(codex, [] {});
+        };
+        if (!active() || capabilityDecline_ || !st::validShellCommand(command)) { reply(false, "终端能力未授权"); return; }
+        pendingCapability_ = "shell";
+        capabilityDecline_ = [reply] { reply(false, "终端能力已撤销"); };
+        const auto op = ++capabilityOperation_;
+        status_->setText("正在临时工作区运行 Bash…");
+        shell_.run(cli_->text().trimmed(), command, [this, active, op, reply](bool success, QString text) {
+            if (capabilityOperation_ != op || !active()) return;
+            dismissCapability();
+            status_->setText(success ? "终端命令已完成" : "终端命令未成功");
+            reply(success, std::move(text));
+        });
+    }
+    void requestDesktopMarkdown(quint64 id, bp::Runtime::Ticket capability, bp::Runtime::Ticket codex,
+                                QString name, QString content, std::function<void(QString)> reply) {
+        const auto active = [this, id, codex] {
+            return id == serial_ && busy_ && !onlyLocal() && approved_ && runtime_.publish(codex, [] {});
+        };
+        if (!active() || !runtime_.publish(capability, [] {}) || capabilityDecline_ || !st::validDesktopMarkdown(name, content)) {
+            reply("未获准创建桌面文件"); return;
+        }
+#ifdef BESTIE_DESKTOP_SURFACE_TEST
+        const QString directory = base_;
+#else
+        const auto directory = st::desktopMarkdownDirectory();
+#endif
+        if (directory.isEmpty() || !QFileInfo(directory).isDir()) { reply("系统桌面目录不可用"); return; }
+        pendingCapability_ = "markdown";
+        capabilityDecline_ = [reply] { reply("已取消新建文件或权限已撤销"); };
+        const auto op = ++capabilityOperation_;
+        auto* dialog = new QDialog(this);
+        dialog->setObjectName("desktopMarkdownConsent");
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle("确认新建桌面文件");
+        dialog->resize(520, 350);
+        auto* layout = new QVBoxLayout(dialog);
+        auto* label = new QLabel("将新建以下文件，不覆盖同名文件：\n" + QDir(directory).filePath(name), dialog);
+        label->setTextFormat(Qt::PlainText);
+        label->setWordWrap(true);
+        layout->addWidget(label);
+        auto* preview = new QPlainTextEdit(dialog);
+        preview->setReadOnly(true);
+        preview->setPlainText(content);
+        layout->addWidget(preview);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, dialog);
+        auto* create = buttons->addButton("创建文件", QDialogButtonBox::AcceptRole);
+        create->setObjectName("confirmDesktopMarkdown");
+        create->setAutoDefault(false);
+        buttons->button(QDialogButtonBox::Cancel)->setDefault(true);
+        connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+        capabilityDialog_ = dialog;
+        connect(dialog, &QDialog::finished, this, [this, dialog, op, active, capability, directory, name, content, reply](int result) {
+            if (capabilityOperation_ != op || capabilityDialog_ != dialog) return;
+            capabilityDialog_.clear();
+            if (result != QDialog::Accepted || !active()) { declineCapability(); return; }
+            QString error;
+            if (!runtime_.publish(capability, [&] { error = st::writeDesktopMarkdown(directory, name, content); })) {
+                declineCapability(); return;
+            }
+            dismissCapability();
+            status_->setText(error.isEmpty() ? "已创建桌面文件 · " + name : error);
+            reply(std::move(error));
+        });
+        QTimer::singleShot(55000, this, [this, op] { if (capabilityOperation_ == op) declineCapability(); });
+        status_->setText("等待确认新建桌面文件…");
+        dialog->open();
+    }
+    void requestDiagnostic(quint64 id, bp::Runtime::Ticket diagnostic, bp::Runtime::Ticket codex,
+                           st::Diagnostic kind, std::function<void(QString)> reply) {
+        const auto allowed = [this, id, diagnostic, codex] {
+            return id == serial_ && busy_ && !onlyLocal() && approved_ &&
+                   runtime_.publish(diagnostic, [] {}) && runtime_.publish(codex, [] {});
+        };
+        if (!allowed() || capabilityDecline_) { reply({}); return; }
+        pendingCapability_ = "diagnostic";
+        capabilityDecline_ = [reply] { reply({}); };
+        const auto op = ++capabilityOperation_;
+        auto* confirm = new QMessageBox(QMessageBox::Question, "确认本机诊断",
+            "读取「" + st::desktopDiagnosticName(kind) + "」并把这项结果交给本轮 Codex 提供商？不运行终端命令。",
+            QMessageBox::Yes | QMessageBox::No, this);
+        confirm->setObjectName("diagnosticConsent");
+        confirm->setAttribute(Qt::WA_DeleteOnClose);
+        confirm->setDefaultButton(QMessageBox::No);
+        capabilityDialog_ = confirm;
+        connect(confirm, &QDialog::finished, this, [this, confirm, allowed, reply, kind, op](int code) {
+            if (capabilityDialog_ != confirm || capabilityOperation_ != op) return;
+            capabilityDialog_.clear();
+            if (code != QMessageBox::Yes || !allowed()) { declineCapability(); return; }
+#ifdef BESTIE_DESKTOP_SURFACE_TEST
+            QString result = "合成诊断结果";
+#else
+            auto result = st::runDesktopDiagnostic(kind);
+#endif
+            dismissCapability();
+            reply(std::move(result));
+        });
+        confirm->open(); confirm->raise(); confirm->activateWindow();
     }
     bool onlyLocal() const { return mode_->currentIndex() == 1; }
     QString localExe() const { return settings_.value("localExecutable", QStandardPaths::findExecutable("llama-server")).toString(); }
@@ -454,11 +673,15 @@ private:
             status_->setText("请先在设置中配置 llama-server 和 GGUF"); return false;
         }
         if (!catalog_.bound("codex")) {
-            if (localReady()) return true;
-            status_->setText("没有可用的回复插件，请先检查设置"); return false;
+            if (localFallback_->isChecked() && localReady()) return true;
+            status_->setText("Codex 未启用，请检查插件设置，或显式切换到仅本机模式"); return false;
         }
         if (!approved_) {
-            if (QMessageBox::question(this, "连接 Codex", "本轮文字（包括语音转成的文字）和你勾选的本地历史会交给 CLI 配置的提供商，可能是远程服务。麦克风原始音频仅由选中的本机听写插件处理，不交给 Codex。继续？") != QMessageBox::Yes) return false;
+            QString notice = "本轮文字（包括语音转成的文字）和你勾选的本地历史会交给 CLI 配置的提供商，可能是远程服务。麦克风原始音频仅由选中的本机听写插件处理，不交给 Codex。";
+            if (st::codexShellAvailable() && catalog_.bound("shell")) notice += "\n已启用沙箱 Bash：命令在本轮临时工作区运行，不能联网或访问真实桌面，输出交给 Codex。";
+            if (catalog_.bound("computer")) notice += "\nCodex 可按你的明确要求打开应用或网址；这不授权它读取网页或操作账户。";
+            if (automaticScreenAllowed()) notice += "\n已启用自动看屏：你明确要求时，当前窗口的一张画面也会交给该提供商，不再逐次确认。";
+            if (QMessageBox::question(this, "连接 Codex", notice + "\n继续？") != QMessageBox::Yes) return false;
             approved_ = true; settings_.setValue("codexExecutable", cli_->text().trimmed());
         }
         return true;
@@ -504,7 +727,7 @@ private:
         }, model, std::move(local));
     }
     void stopTurn() {
-        ++serial_; busy_ = false; playing_ = false; turnSlot_ = {}; codex_.stop(); dismissScreenConsent(); localModel_.stop(); voice_.stop(); endVoiceSession();
+        ++serial_; busy_ = false; playing_ = false; turnSlot_ = {}; codex_.stop(); shell_.stop(); dismissCapability(); localModel_.stop(); voice_.stop(); endVoiceSession();
         animate(st::AvatarAction::neutral);
         status_->setText("已停止");
     }
@@ -535,7 +758,7 @@ private:
             try { memory = store_.read(); } catch (const std::exception&) { /* damaged data left intact */ }
         }
         auto speech = std::make_shared<st::SpeechTurn>();
-        auto screenRequested = std::make_shared<bool>(false);
+        auto capabilityRequested = std::make_shared<bool>(false);
         const auto voiceTicket = catalog_.bound("voice");
         const auto profile = profileId();
         if (voiceTicket && !profile.isEmpty())
@@ -548,9 +771,9 @@ private:
             source_->setText("回复来源：" + source);
             speech->append(delta, submit);
         };
-        auto finish = [this, id, text, visual, screenRequested, speech, submit](QString answer, QString error, QString source) {
+        auto finish = [this, id, text, visual, capabilityRequested, speech, submit](QString answer, QString error, QString source) {
             if (id != serial_) return;
-            busy_ = false; turnSlot_ = {}; dismissScreenConsent();
+            busy_ = false; turnSlot_ = {}; shell_.stop(); dismissCapability();
             const auto resume = qScopeGuard([this, id] { resumeVoiceWhenReady(id); });
             if (!playing_) animate(st::AvatarAction::neutral);
             if (!error.isEmpty()) {
@@ -569,7 +792,7 @@ private:
             last_ = answer; transcript_->appendPlainText("Bestie：" + answer);
             source_->setText("回复来源：" + source);
             if (!speech->committed() && profileId().isEmpty()) status_->setText("回复完成");
-            if (!visual && !*screenRequested) {
+            if (!visual && !*capabilityRequested) {
                 if (const auto store = catalog_.bound("store")) {
                     try { runtime_.publish(*store, [&] { store_.append(text, answer); }); }
                     catch (const std::exception& e) { status_->setText(QString::fromUtf8(e.what())); }
@@ -586,28 +809,63 @@ private:
                 }, [t = *offline, source, feed](const QString& delta) { feed(t, delta, source); }, fromVoice);
         };
         if (onlyLocal()) { useLocal("仅本机"); return; }
-        if (!codex) { useLocal("本地备用"); return; }
+        if (!codex) { useLocal("本地备用"); return; } // Provider approval already checked opt-in and availability.
         turnSlot_ = "codex";
         const QString codexSource = "Codex · CLI 配置提供商";
         status_->setText("等待 " + codexSource + "…");
         st::CodexBridge::ObserveScreen observe;
         if (!visual) if (const auto screen = catalog_.bound("screen")) {
-            observe = [this, id, t = *screen, c = *codex, screenRequested](st::CodexBridge::ScreenResult reply) {
-                *screenRequested = true;
+            observe = [this, id, t = *screen, c = *codex, capabilityRequested](st::CodexBridge::ScreenResult reply) {
+                *capabilityRequested = true;
                 requestScreen(id, t, c, std::move(reply));
             };
         }
+        st::CodexBridge::OpenApp openApp;
+        if (!visual && st::nativeAppLaunchAvailable()) if (const auto computer = catalog_.bound("computer")) {
+            openApp = [this, id, t = *computer, c = *codex, capabilityRequested](QString query, st::CodexBridge::AppResult reply) {
+                *capabilityRequested = true;
+                requestAppLaunch(id, t, c, std::move(query), std::move(reply));
+            };
+        }
+        st::CodexBridge::OpenUrl openUrl;
+        if (!visual) if (const auto computer = catalog_.bound("computer")) {
+            openUrl = [this, id, t = *computer, c = *codex, capabilityRequested](QUrl url, st::CodexBridge::AppResult reply) {
+                *capabilityRequested = true;
+                requestBrowserNavigation(id, t, c, std::move(url), std::move(reply));
+            };
+        }
+        st::CodexBridge::Diagnose diagnose;
+        if (!visual) if (const auto diagnostic = catalog_.bound("diagnostic")) {
+            diagnose = [this, id, t = *diagnostic, c = *codex, capabilityRequested](st::Diagnostic kind, std::function<void(QString)> reply) {
+                *capabilityRequested = true;
+                requestDiagnostic(id, t, c, kind, std::move(reply));
+            };
+        }
+        st::CodexBridge::CreateMarkdown createMarkdown;
+        if (!visual) if (const auto markdown = catalog_.bound("markdown")) {
+            createMarkdown = [this, id, t = *markdown, c = *codex, capabilityRequested]
+                (QString name, QString content, std::function<void(QString)> reply) {
+                *capabilityRequested = true;
+                requestDesktopMarkdown(id, t, c, std::move(name), std::move(content), std::move(reply));
+            };
+        }
+        st::CodexBridge::RunShell runShell;
+        if (!visual && st::codexShellAvailable()) if (const auto shell = catalog_.bound("shell")) {
+            runShell = [this, id, t = *shell, c = *codex, capabilityRequested](QString command, st::CodexShell::Result reply) {
+                *capabilityRequested = true;
+                requestShell(id, t, c, std::move(command), std::move(reply));
+            };
+        }
         codex_.start(cli_->text().trimmed(), base_ + "/codex-scratch", text, history_->isChecked() ? memory : QJsonArray{},
-            [this, id, t = *codex, visual, canUseLocal, useLocal, finish, speech, codexSource, screenRequested](QString answer, QString error) {
+            [this, id, t = *codex, visual, canUseLocal, useLocal, finish, speech, codexSource, capabilityRequested](QString answer, QString error) {
                 if (id != serial_ || !runtime_.publish(t, [] {})) return;
-                if (!error.isEmpty() && speech->mayFallback(canUseLocal, visual || *screenRequested)) {
+                if (!error.isEmpty() && speech->mayFallback(canUseLocal && localFallback_->isChecked(), visual || *capabilityRequested)) {
                     *speech = {}; // Discard the unsent Codex tail before the first local delta.
                     useLocal("本地备用"); return;
                 }
-                finish(answer, !error.isEmpty() && !visual && !canUseLocal && !speech->committed()
-                                ? error + " · 未配置本地备用模型" : error, codexSource);
+                finish(answer, error, codexSource);
             }, std::move(approvedImage), [t = *codex, codexSource, feed](const QString& delta) { feed(t, delta, codexSource); },
-            std::move(observe), fromVoice);
+            std::move(observe), fromVoice, std::move(openApp), std::move(diagnose), std::move(openUrl), std::move(createMarkdown), std::move(runShell));
     }
     st::VoiceStudio::Status voiceStatus(quint64 id, bp::Runtime::Ticket ticket) {
         return [this, id, t = std::move(ticket)](QString status, bool audible) {
@@ -645,141 +903,224 @@ private:
         using enum st::SystemPermission;
         const QString feature = permission == microphone ? "麦克风" : "屏幕录制";
         const QString retry = permission == microphone ? "授权后再点一次「语音对话」。仍可用文字对话。"
-                                                       : "授权后重试「看屏幕」。如果系统要求，退出并重新打开 Bestie。";
-        QMessageBox box(QMessageBox::Information, "需要" + feature + "权限",
-                        "Bestie 还没有" + feature + "权限。请前往「" + permissionPath(permission) + "」允许 Bestie。\n" + retry,
+            : "看屏时请在 macOS 选择具体窗口或显示器。只有你确认发送，截图才会交给模型。";
+        QMessageBox box(QMessageBox::Information, feature + "权限",
+                        "权限入口：" + permissionPath(permission) + "。\n" + retry,
                         QMessageBox::Cancel, this);
         auto* open = box.addButton("打开系统设置", QMessageBox::ActionRole);
         box.exec();
         if (box.clickedButton() == open) openPermissionSettings(permission, this);
     }
-    void dismissScreenConsent() {
-        if (auto dialog = std::exchange(screenConsent_, {})) dialog->reject();
+
+    void dismissCapability() {
+        ++capabilityOperation_;
+        capabilityDecline_ = {};
+        pendingCapability_ = {};
+        if (auto cancel = std::exchange(cancelScreenSelection_, {})) cancel();
+        if (auto dialog = std::exchange(capabilityDialog_, {})) dialog->reject();
     }
-    static QByteArray encodeScreen(const QImage& image) {
-        QByteArray jpg;
-        QBuffer buffer(&jpg);
-        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "JPEG", 74) || jpg.size() > 512 * 1024) return {};
-        return jpg;
+    void declineCapability() {
+        auto denied = std::exchange(capabilityDecline_, {});
+        dismissCapability();
+        if (denied) denied();
+    }
+    using ScreenSend = std::function<void(QByteArray, QString)>;
+    void screenPicker(bool modelRequested, const std::function<bool()>& allowed,
+                      const std::function<bool()>& canSend, ScreenSend sent, std::function<void()> denied) {
+        if (!allowed() || capabilityDecline_) { denied(); return; }
+        pendingCapability_ = "screen";
+        capabilityDecline_ = std::move(denied);
+        const auto op = ++capabilityOperation_;
+        const auto active = [self = QPointer<Desktop>(this), op, allowed] {
+            return self && self->capabilityOperation_ == op && allowed();
+        };
+        const auto completed = [self = QPointer<Desktop>(this), active, modelRequested, sent, canSend](st::ScreenCapture result) {
+            if (!active()) return;
+            if (auto cancel = std::exchange(self->cancelScreenSelection_, {})) cancel();
+            if (result.image.isNull()) {
+                self->status_->setText(result.error);
+                self->declineCapability();
+                return;
+            }
+            self->showScreenPreview(std::move(result.image), modelRequested, active, canSend, sent);
+        };
+#if defined(Q_OS_MACOS) && !defined(BESTIE_DESKTOP_SURFACE_TEST)
+        status_->setText("请在 macOS 选择要截图的窗口或显示器…");
+        raise(); activateWindow();
+        cancelScreenSelection_ = st::selectMacScreen(active, completed);
+        QTimer::singleShot(55000, this, [this, op] {
+            if (capabilityOperation_ != op || !cancelScreenSelection_) return;
+            status_->setText("系统选择已超时，请重试"); declineCapability();
+        });
+#else
+#ifdef BESTIE_DESKTOP_SURFACE_TEST
+        const QList<st::DisplayCapture> displays{{"测试显示器", [this](auto active, auto done) {
+            if (!active()) return;
+            ++syntheticCaptures;
+            if (!syntheticCaptureError.isEmpty()) { done({{}, syntheticCaptureError}); return; }
+            QImage image(80, 50, QImage::Format_RGB32);
+            image.fill(Qt::blue);
+            if (delaySyntheticCapture) pendingSyntheticCapture = [done, image] { done({image, {}}); };
+            else done({image, {}});
+        }}};
+#else
+        const auto displays = st::screenDisplays();
+#endif
+        if (displays.isEmpty()) { status_->setText("没有可截取的显示器"); declineCapability(); return; }
+        QStringList choices;
+        for (const auto& display : displays) choices.append(display.label);
+        auto* pick = new QInputDialog(this);
+        pick->setAttribute(Qt::WA_DeleteOnClose);
+        pick->setObjectName("screenPicker");
+        pick->setWindowTitle(modelRequested ? "Bestie 请求查看屏幕" : "一次性本机截图");
+        pick->setLabelText(displays.size() == 1 ? "截取当前显示器并在本机预览，不会自动发送。"
+                                                 : "请选择一个显示器。继续后只在本机预览，不会自动发送。");
+        pick->setComboBoxItems(choices);
+        pick->setOkButtonText("截取并预览"); pick->setCancelButtonText(modelRequested ? "不授权" : "取消");
+        capabilityDialog_ = pick;
+        status_->setText("请选择要截图的显示器…");
+        connect(pick, &QInputDialog::finished, this, [this, pick, choices, displays, active, op, completed](int code) {
+            if (capabilityDialog_ != pick || capabilityOperation_ != op) return;
+            capabilityDialog_.clear();
+            const auto selected = choices.indexOf(pick->textValue());
+            if (code != QDialog::Accepted || !active() || selected < 0) { declineCapability(); return; }
+            QTimer::singleShot(0, this, [this, capture = displays.at(selected).capture, active, op, completed] {
+                if (!active()) return;
+                status_->setText("正在截取所选显示器…");
+                QTimer::singleShot(12000, this, [this, op] {
+                    if (capabilityOperation_ != op || capabilityDialog_) return;
+                    status_->setText("截图超时，请重试"); declineCapability();
+                });
+                capture(active, completed);
+            });
+        });
+        pick->open(); pick->raise(); pick->activateWindow();
+#endif
+    }
+    void showScreenPreview(QImage image, bool modelRequested, const std::function<bool()>& active,
+                           const std::function<bool()>& canSend, const ScreenSend& sent) {
+        // Display the exact encoded image the provider will receive, not a sharper stand-in.
+        auto jpeg = canSend() ? st::encodeScreenImage(image) : QByteArray{};
+        if (!jpeg.isEmpty()) image = QImage::fromData(jpeg, "JPEG");
+        auto* preview = new QDialog(this);
+        preview->setAttribute(Qt::WA_DeleteOnClose);
+        preview->setObjectName("screenPreview");
+        preview->setWindowTitle("本机预览 · 未发送给模型");
+        auto* layout = new QVBoxLayout(preview);
+        auto* viewport = new QScrollArea;
+        auto* picture = new QLabel;
+        viewport->setWidget(picture);
+        viewport->setAlignment(Qt::AlignCenter);
+        const auto available = preview->screen()->availableGeometry().size();
+        const auto bounds = QSize(qBound(160, available.width() - 96, 760), qBound(120, available.height() - 275, 480));
+        const auto small = image.width() <= bounds.width() && image.height() <= bounds.height();
+        const auto fitPixmap = QPixmap::fromImage(small ? image : image.scaled(bounds, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        const auto setPixmap = [picture](const QPixmap& pixmap) { picture->setPixmap(pixmap); picture->resize(pixmap.size()); };
+        setPixmap(fitPixmap);
+        viewport->setMinimumSize(fitPixmap.width() + 4, fitPixmap.height() + 4);
+        layout->addWidget(viewport, 1);
+        auto* zoom = new QCheckBox(QString("原尺寸（%1 × %2 像素）").arg(image.width()).arg(image.height()));
+        connect(zoom, &QCheckBox::toggled, preview, [image, setPixmap, fitPixmap](bool actual) {
+            setPixmap(actual ? QPixmap::fromImage(image) : fitPixmap);
+        });
+        layout->addWidget(zoom);
+        auto* detail = new QLabel(!jpeg.isEmpty()
+            ? "发送后，这张图会交给 Codex CLI 配置的提供商（可能在远程）。Bestie 不保存截图或本轮问答。"
+            : canSend() ? "截图无法压缩到发送上限。可以本机查看，但不会发送。"
+                        : "当前回复模式不可发送截图，只在本机预览。");
+        detail->setWordWrap(true); layout->addWidget(detail);
+        QLineEdit* question = nullptr;
+        if (!modelRequested && !jpeg.isEmpty()) {
+            question = new QLineEdit("请简要描述这张截图中显示的内容。");
+            question->setMaxLength(1500);
+            layout->addWidget(question);
+        }
+        auto* buttons = new QHBoxLayout;
+        buttons->addStretch();
+        auto* decline = new QPushButton(jpeg.isEmpty() ? "关闭" : "不发送");
+        decline->setDefault(true);
+        buttons->addWidget(decline);
+        connect(decline, &QPushButton::clicked, preview, &QDialog::reject);
+        if (!jpeg.isEmpty()) {
+            auto* send = new QPushButton("发送这张截图");
+            send->setObjectName("sendApprovedScreenshot");
+            send->setAutoDefault(false);
+            buttons->addWidget(send);
+            if (question) connect(question, &QLineEdit::textChanged, send, [send](const QString& text) { send->setEnabled(!text.trimmed().isEmpty()); });
+            connect(send, &QPushButton::clicked, preview, [question, preview] {
+                if (!question || !question->text().trimmed().isEmpty()) preview->accept();
+            });
+        }
+        layout->addLayout(buttons);
+        capabilityDialog_ = preview;
+        status_->setText("截图已就绪 · 尚未发送");
+        connect(preview, &QDialog::finished, this, [this, preview, question, active, canSend, jpeg = std::move(jpeg), sent](int code) {
+            if (capabilityDialog_ != preview) return;
+            capabilityDialog_.clear();
+            if (code != QDialog::Accepted || jpeg.isEmpty() || !active() || !canSend()) { declineCapability(); return; }
+            auto text = question ? question->text().trimmed() : QString{};
+            if (question && text.isEmpty()) { declineCapability(); return; }
+            dismissCapability();
+            sent(jpeg, std::move(text));
+        });
+        preview->open(); preview->raise(); preview->activateWindow();
+    }
+    bool automaticScreenAllowed() const { return automaticScreen_ && automaticScreen_->isChecked(); }
+    void observeForeground(const std::function<bool()>& allowed, st::CodexBridge::ScreenResult reply) {
+        if (!allowed() || capabilityDecline_ || !automaticScreenAllowed()) { reply({}); return; }
+        pendingCapability_ = "screen";
+        capabilityDecline_ = [reply] { reply({}); };
+        const auto op = ++capabilityOperation_;
+        const auto active = [self = QPointer<Desktop>(this), op, allowed] {
+            return self && self->capabilityOperation_ == op && self->automaticScreenAllowed() && allowed();
+        };
+        const auto complete = [self = QPointer<Desktop>(this), active, reply](st::ScreenCapture result) {
+            if (!active()) return;
+            if (result.image.isNull()) {
+                self->status_->setText(result.error);
+                self->declineCapability();
+                return;
+            }
+            auto jpeg = st::encodeScreenImage(result.image);
+            self->dismissCapability();
+            self->status_->setText(jpeg.isEmpty() ? "当前窗口画面无法提交" : "已读取当前窗口 · 未保存截图");
+            reply(std::move(jpeg));
+        };
+        status_->setText("正在读取当前窗口…");
+#if defined(BESTIE_DESKTOP_SURFACE_TEST)
+        QTimer::singleShot(0, this, [this, active, complete] {
+            if (!active()) return;
+            ++syntheticCaptures;
+            if (!syntheticCaptureError.isEmpty()) { complete({{}, syntheticCaptureError}); return; }
+            QImage image(80, 50, QImage::Format_RGB32);
+            image.fill(Qt::blue);
+            if (delaySyntheticCapture) pendingSyntheticCapture = [complete, image] { complete({image, {}}); };
+            else complete({image, {}});
+        });
+#elif defined(Q_OS_MACOS)
+        cancelScreenSelection_ = st::captureMacForeground(active, complete);
+#endif
+        QTimer::singleShot(9000, this, [this, op] {
+            if (capabilityOperation_ != op) return;
+            status_->setText("读取当前窗口超时，已停止"); declineCapability();
+        });
     }
     void requestScreen(quint64 id, bp::Runtime::Ticket screen, bp::Runtime::Ticket codex, st::CodexBridge::ScreenResult reply) {
         const auto active = [this, id, screen, codex] {
             return id == serial_ && busy_ && !onlyLocal() && approved_ &&
                    runtime_.publish(screen, [] {}) && runtime_.publish(codex, [] {});
         };
-        if (!active()) { reply({}); return; }
-        QList<QPointer<QScreen>> displays;
-        QStringList choices;
-        for (auto* display : QGuiApplication::screens()) {
-            displays.append(display);
-            choices << QString("%1 · %2").arg(displays.size()).arg(display->name());
-        }
-        if (choices.isEmpty()) { reply({}); return; }
-        auto* pick = new QInputDialog(this);
-        pick->setAttribute(Qt::WA_DeleteOnClose);
-        pick->setObjectName("screenPicker");
-        pick->setWindowTitle("Bestie 请求查看屏幕");
-        pick->setLabelText("请选择要截图的显示器。确认后先在本机预览，还不会发送给模型。");
-        pick->setComboBoxItems(choices);
-        pick->setOkButtonText("截取并预览"); pick->setCancelButtonText("不授权");
-        screenConsent_ = pick;
-        status_->setText("正在等待一次性看屏授权…");
-        connect(pick, &QInputDialog::finished, this, [this, pick, choices, displays, active, reply](int code) {
-            if (screenConsent_ != pick) return; // Stopped or timed out.
-            screenConsent_.clear();
-            if (code != QDialog::Accepted || !active()) { reply({}); return; }
-            const auto selected = choices.indexOf(pick->textValue());
-            // Let the picker hide before capturing. Re-resolve the chosen display by identity.
-            QTimer::singleShot(0, this, [this, displays, selected, active, reply] {
-                if (!active() || selected < 0 || !displays.at(selected)) { reply({}); return; }
-                const auto index = QGuiApplication::screens().indexOf(displays.at(selected).data());
-                if (index < 0) { reply({}); return; }
-                QString error;
-                bool permissionDenied = false;
-#ifdef BESTIE_DESKTOP_SURFACE_TEST
-                ++syntheticCaptures;
-                QImage image(80, 50, QImage::Format_RGB32);
-                image.fill(Qt::blue);
-#else
-                const auto image = st::captureScreenAt(int(index), error, permissionDenied);
-#endif
-                if (!active()) { reply({}); return; }
-                if (image.isNull()) {
-                    status_->setText(error);
-                    reply({});
-                    if (permissionDenied) offerPermissionSettings(st::SystemPermission::screen);
-                    return;
-                }
-                auto* preview = new QDialog(this);
-                preview->setAttribute(Qt::WA_DeleteOnClose);
-                preview->setObjectName("screenPreview");
-                preview->setWindowTitle("本机预览 · 未发送给模型");
-                auto* layout = new QVBoxLayout(preview);
-                auto* picture = new QLabel;
-                picture->setPixmap(QPixmap::fromImage(image.scaled(780, 540, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
-                layout->addWidget(picture);
-                auto* detail = new QLabel("只把这张截图发送给 Codex CLI 配置的提供商（可能是远程服务）。Bestie 不保存本轮对话或截图。");
-                detail->setWordWrap(true); layout->addWidget(detail);
-                auto* send = new QPushButton("发送这张截图"); auto* decline = new QPushButton("不发送");
-                auto* actions = new QHBoxLayout; actions->addStretch(); actions->addWidget(decline); actions->addWidget(send);
-                decline->setDefault(true); layout->addLayout(actions);
-                connect(send, &QPushButton::clicked, preview, &QDialog::accept);
-                connect(decline, &QPushButton::clicked, preview, &QDialog::reject);
-                screenConsent_ = preview;
-                connect(preview, &QDialog::finished, this, [this, preview, active, image, reply](int code) {
-                    if (screenConsent_ != preview) return;
-                    screenConsent_.clear();
-                    auto jpeg = code == QDialog::Accepted && active() ? encodeScreen(image) : QByteArray{};
-                    if (code == QDialog::Accepted && jpeg.isEmpty()) status_->setText("截图不可用或超过发送上限");
-                    reply(std::move(jpeg));
-                });
-                preview->open();
-            });
-        });
-        pick->open();
+        if (automaticScreenAllowed()) { observeForeground(active, std::move(reply)); return; }
+        screenPicker(true, active, active, [reply](QByteArray jpeg, QString) { reply(std::move(jpeg)); }, [reply] { reply({}); });
     }
     void previewScreen() {
         const auto screen = catalog_.bound("screen");
-        if (!screen) return;
-        if (voiceSession_ || busy_) stopTurn();
-        const auto id = serial_;
-        const auto displays = QGuiApplication::screens();
-        QStringList choices;
-        for (int i = 0; i < displays.size(); ++i) choices << QString("%1 · %2").arg(i + 1).arg(displays[i]->name());
-        if (choices.isEmpty()) return;
-        bool ok = false;
-        const auto choice = QInputDialog::getItem(this, "一次性本机截图", "确认后读取所选屏幕一次；不保存、不上传。", choices, 0, false, &ok);
-        if (!ok || id != serial_ || displays != QGuiApplication::screens() || !runtime_.publish(*screen, [] {})) return;
-        QString error;
-        bool permissionDenied = false;
-        const auto image = st::captureScreenAt(choices.indexOf(choice), error, permissionDenied);
-        if (image.isNull()) {
-            status_->setText(error);
-            if (permissionDenied) offerPermissionSettings(st::SystemPermission::screen);
-            return;
-        }
-        QDialog dialog(this); dialog.setWindowTitle("本机预览 · 未发送给模型");
-        auto* layout = new QVBoxLayout(&dialog);
-        auto* preview = new QLabel;
-        preview->setPixmap(QPixmap::fromImage(image.scaled(780, 540, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
-        layout->addWidget(preview);
-        auto* ask = new QPushButton("向 Codex 发送这张截图…");
-        ask->setEnabled(!onlyLocal() && catalog_.bound("codex").has_value());
-        layout->addWidget(ask);
-        connect(ask, &QPushButton::clicked, &dialog, [&] {
-            bool agreed = false;
-            const auto question = QInputDialog::getText(&dialog, "确认将截图交给模型",
-                "会把这张截图及下方问题交给 CLI 配置的提供商（可能是远程服务）。不附历史，不保存此轮。",
-                QLineEdit::Normal, "请简要描述这张屏幕截图中显示的内容。", &agreed).left(1500);
-            if (!agreed || id != serial_ || question.trimmed().isEmpty() || !runtime_.publish(*screen, [] {})) return;
-            auto jpg = encodeScreen(image);
-            if (jpg.isEmpty()) {
-                status_->setText("无法准备截图（空内容或超过上限）"); return;
-            }
-            dialog.accept();
-            sendTurn(std::move(jpg), question);
-        });
-        dialog.exec();
+        if (!screen) { status_->setText("请在插件设置中启用屏幕观察"); return; }
+        if (voiceSession_ || busy_ || capabilityDecline_) stopTurn();
+        const auto active = [this, id = serial_, screen = *screen] { return id == serial_ && runtime_.publish(screen, [] {}); };
+        const auto codex = catalog_.bound("codex");
+        const auto canSend = [this, codex] { return !onlyLocal() && codex && runtime_.publish(*codex, [] {}); };
+        screenPicker(false, active, canSend, [this](QByteArray jpeg, QString text) { sendTurn(std::move(jpeg), std::move(text)); }, [] {});
     }
 
     bp::Runtime& runtime_;
@@ -788,6 +1129,7 @@ private:
     st::JsonStore store_;
     QSettings settings_;
     st::CodexBridge codex_;
+    st::CodexShell shell_;
     st::LocalModel localModel_;
     st::VoiceStudio voice_;
     st::Dictation dictation_;
@@ -800,10 +1142,14 @@ private:
     QSystemTrayIcon* tray_{};
     std::set<std::string> armed_;
     QLineEdit *cli_{}, *input_{};
-    QPointer<QDialog> screenConsent_;
+    QPointer<QDialog> capabilityDialog_;
+    std::function<void()> capabilityDecline_;
+    st::CancelScreenSelection cancelScreenSelection_;
+    std::string_view pendingCapability_;
+    quint64 capabilityOperation_{};
     QComboBox *profile_{}, *mode_{}, *asrModel_{};
     QJsonArray asrModels_;
-    QCheckBox* history_{};
+    QCheckBox *history_{}, *automaticScreen_{}, *localFallback_{};
     QPlainTextEdit* transcript_{};
     QLabel *status_{}, *source_{}, *voiceState_{}, *generalState_{}, *asrState_{};
     QString last_, voiceAsr_;
@@ -853,7 +1199,7 @@ int main(int argc, char** argv) {
         check(settings && !visible("chatWindow"), "plugins must open settings, not chat");
         auto* tab = settings->findChild<QTabWidget*>();
         auto* list = settings->findChild<QTreeWidget*>("installedPlugins");
-        check(tab && tab->currentWidget()->objectName() == "pluginPage" && list && list->topLevelItemCount() == 9, "inventory missing or wrong page");
+        check(tab && tab->currentWidget()->objectName() == "pluginPage" && list && list->topLevelItemCount() == 12, "inventory missing or wrong page");
         if (argc == 2) settings->grab().save(QString::fromLocal8Bit(argv[1]));
         settings->close();
         QMouseEvent leftDown(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
@@ -911,7 +1257,9 @@ int main(int argc, char** argv) {
         picker->accept(); app.processEvents();
         auto* preview = qobject_cast<QDialog*>(visible("screenPreview"));
         check(preview && desktop.syntheticCaptures == 1 && returned.isEmpty(), "capture bypassed the local-only preview");
-        preview->accept();
+        auto* sendScreenshot = preview->findChild<QPushButton*>("sendApprovedScreenshot");
+        check(sendScreenshot && sendScreenshot->isEnabled(), "approved screenshot action is not available");
+        sendScreenshot->click();
         check(!returned.isEmpty() && QImage::fromData(returned, "JPEG").pixelColor(40, 25).blue() > 240,
               "approved preview did not return the selected synthetic screen");
         returned.clear();
@@ -920,10 +1268,122 @@ int main(int argc, char** argv) {
         check(picker, "screen picker missing after submission");
         picker->accept(); app.processEvents();
         check(visible("screenPreview") && desktop.syntheticCaptures == 2, "second synthetic screen preview missing");
-        for (const auto& plugin : catalog.inventory()) if (plugin.installed.package.id == "bestie.builtin-screen-preview")
-            catalog.setEnabled(plugin.installed.package, false);
+        const bp::Package screenPackage{"bestie.builtin-screen-preview", "1.0.0"};
+        catalog.setEnabled(screenPackage, false);
         app.processEvents();
         check(!visible("screenPreview") && returned.isEmpty(), "disabled screen capability could still send media");
+        catalog.setEnabled(screenPackage, true);
+        desktop.testRefreshBindings();
+        desktop.delaySyntheticCapture = true;
+        desktop.testScreenConsent(screenReply);
+        picker = qobject_cast<QDialog*>(visible("screenPicker"));
+        check(picker, "screen picker missing before async capture");
+        picker->accept(); app.processEvents();
+        check(bool(desktop.pendingSyntheticCapture) && !visible("screenPreview"), "fake capture did not wait asynchronously");
+        const auto beforeRevocation = returns;
+        catalog.setEnabled(screenPackage, false);
+        check(returns == beforeRevocation + 1 && returned.isEmpty(), "revocation did not deny the in-flight capture");
+        desktop.pendingSyntheticCapture(); app.processEvents();
+        check(!visible("screenPreview") && returns == beforeRevocation + 1, "late capture reopened preview or published a second result");
+        catalog.setEnabled(screenPackage, true);
+        desktop.testRefreshBindings();
+        desktop.delaySyntheticCapture = false;
+        desktop.syntheticCaptureError = "macOS 无法开始截取所选内容（测试 -3801）";
+        const auto beforeCaptureError = returns;
+        desktop.testScreenConsent(screenReply);
+        picker = qobject_cast<QDialog*>(visible("screenPicker"));
+        check(picker, "screen picker missing before capture failure");
+        picker->accept(); app.processEvents();
+        check(!visible("screenPreview") && returns == beforeCaptureError + 1 && returned.isEmpty() &&
+              chatStatus->text() == desktop.syntheticCaptureError,
+              "capture failure did not show its stage and release consent without sending media");
+        desktop.syntheticCaptureError.clear();
+        desktop.testManualLocalPreview();
+        picker = qobject_cast<QDialog*>(visible("screenPicker"));
+        check(picker, "manual capture should share the display picker");
+        picker->accept(); app.processEvents();
+        preview = qobject_cast<QDialog*>(visible("screenPreview"));
+        check(preview && !preview->findChild<QPushButton*>("sendApprovedScreenshot"), "local-only mode exposed screenshot transmission");
+        preview->reject();
+        const auto localFallback = settings->findChild<QCheckBox*>("allowLocalFallback");
+        check(localFallback && !localFallback->isChecked(), "Codex mode must not switch providers by default");
+        const auto automatic = settings->findChild<QCheckBox*>("automaticScreenObservation");
+        check(automatic && !automatic->isChecked(), "automatic screen sharing must be opt-in");
+        automatic->setChecked(true);
+        returned.clear();
+        const auto beforeAutomatic = returns;
+        const auto capturesBeforeAutomatic = desktop.syntheticCaptures;
+        desktop.testScreenConsent(screenReply);
+        app.processEvents();
+        check(!visible("screenPicker") && !visible("screenPreview") && desktop.syntheticCaptures == capturesBeforeAutomatic + 1 &&
+              returns == beforeAutomatic + 1 && !returned.isEmpty(), "opted-in observation did not return one frame inline");
+        desktop.delaySyntheticCapture = true;
+        desktop.testScreenConsent(screenReply);
+        app.processEvents();
+        automatic->setChecked(false);
+        desktop.pendingSyntheticCapture(); app.processEvents();
+        check(returns == beforeAutomatic + 2 && returned.isEmpty() && !visible("screenPreview"),
+              "revoking automatic screen sharing leaked a late frame or opened a preview");
+        desktop.delaySyntheticCapture = false;
+        const bp::Package computerPackage{"bestie.builtin-computer-handoff", "1.0.0"};
+        std::optional<bool> launchResult;
+        const auto appReply = [&](bool result) { launchResult = result; };
+        const auto browserTicket = *catalog.bound("computer");
+        const QUrl syntheticTarget("https://example.com/");
+        desktop.testBrowserNavigation(browserTicket, syntheticTarget, appReply);
+        check(launchResult == true && desktop.syntheticOpenedUrl == syntheticTarget, "browser request did not dispatch inline");
+        launchResult.reset();
+        desktop.testAppConsent(appReply);
+        check(launchResult == true && desktop.syntheticAppLaunches == 1 && !visible("appLaunchConsent"),
+              "native launch did not return its result inline");
+        launchResult.reset();
+        desktop.testAppConsent(appReply, "/tmp/untrusted.app");
+        check(launchResult == false && desktop.syntheticAppLaunches == 1, "launch accepted a path");
+        launchResult.reset();
+        desktop.delaySyntheticLaunch = true;
+        desktop.testAppConsent(appReply);
+        check(desktop.pendingSyntheticLaunch && !launchResult, "native launch should wait for the platform result");
+        catalog.setEnabled(computerPackage, false);
+        desktop.pendingSyntheticLaunch();
+        check(launchResult == false && desktop.syntheticAppLaunches == 2, "revoked launch published a late success");
+        launchResult.reset();
+        desktop.testBrowserNavigation(browserTicket, QUrl("https://example.com/too-late"), appReply);
+        check(launchResult == false && desktop.syntheticOpenedUrl == syntheticTarget, "revoked capability dispatched a browser request");
+        catalog.setEnabled(computerPackage, true);
+        desktop.testRefreshBindings();
+        const bp::Package markdownPackage{"bestie.builtin-desktop-markdown", "1.0.0"};
+        const auto markdown = *catalog.bound("markdown");
+        std::optional<QString> markdownResult;
+        const auto markdownReply = [&](QString error) { markdownResult = std::move(error); };
+        const QString approvedFile = dir.filePath("已确认.md");
+        desktop.testMarkdownConsent(markdown, "已确认.md", markdownReply);
+        auto* markdownDialog = qobject_cast<QDialog*>(visible("desktopMarkdownConsent"));
+        check(markdownDialog && !markdownResult && !QFileInfo::exists(approvedFile), "file was written before review");
+        const auto* previewText = markdownDialog->findChild<QPlainTextEdit*>();
+        auto* createFile = markdownDialog->findChild<QPushButton*>("confirmDesktopMarkdown");
+        check(previewText && previewText->toPlainText() == "# 合成标题\n合成故事。\n" && createFile, "file preview does not show the exact content");
+        createFile->click();
+        check(markdownResult && markdownResult->isEmpty() && QFileInfo::exists(approvedFile), "approved Markdown was not created");
+        markdownResult.reset();
+        desktop.testMarkdownConsent(markdown, "未确认.md", markdownReply);
+        check(visible("desktopMarkdownConsent"), "missing review dialog before revocation");
+        catalog.setEnabled(markdownPackage, false);
+        check(!visible("desktopMarkdownConsent") && markdownResult && !markdownResult->isEmpty() &&
+              !QFileInfo::exists(dir.filePath("未确认.md")), "revoked Markdown capability wrote a file");
+        const bp::Package diagPackage{"bestie.builtin-system-diagnostic", "1.0.0"};
+        catalog.setEnabled(diagPackage, true);
+        desktop.testRefreshBindings();
+        std::optional<QString> diagResult;
+        const auto diagReply = [&](QString result) { diagResult = std::move(result); };
+        desktop.testDiagnosticConsent(diagReply);
+        auto* diag = qobject_cast<QMessageBox*>(visible("diagnosticConsent"));
+        check(diag && !diagResult, "diagnostic ran without confirmation");
+        diag->button(QMessageBox::Yes)->click();
+        check(diagResult && *diagResult == "合成诊断结果", "confirmed diagnostics did not report result");
+        diagResult.reset();
+        desktop.testDiagnosticConsent(diagReply);
+        catalog.setEnabled(diagPackage, false);
+        check(!visible("diagnosticConsent") && diagResult && diagResult->isEmpty(), "revoked diagnostic still eligible to run");
         desktop.close(); check(pet->isVisible(), "closing chat should keep the pet visible");
         return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

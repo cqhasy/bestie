@@ -1,14 +1,13 @@
 #include "starter.hpp"
 
 #include <QDesktopServices>
+#include <QBuffer>
+#include <QPointer>
 #include <QGuiApplication>
 #include <QScreen>
 #include <QPixmap>
-#include <QProcess>
 #include <QUrl>
-#ifdef Q_OS_MACOS
-#include <CoreGraphics/CoreGraphics.h>
-#endif
+#include <utility>
 
 namespace bestie::starter {
 bool openPrivacySettings(SystemPermission permission) {
@@ -24,30 +23,44 @@ bool openPrivacySettings(SystemPermission permission) {
     return false;
 }
 
-QImage captureScreenAt(int index, QString& error, bool& permissionDenied) {
-    permissionDenied = false;
-    const auto screens = QGuiApplication::screens();
-    if (index < 0 || index >= screens.size()) { error = "所选屏幕已断开"; return {}; }
-#ifdef Q_OS_MACOS
-    if (!CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess()) {
-        permissionDenied = true;
-        error = "没有屏幕录制权限";
-        return {};
+#ifndef Q_OS_MACOS
+QList<DisplayCapture> screenDisplays() {
+    QList<DisplayCapture> displays;
+    for (auto* screen : QGuiApplication::screens()) {
+        displays.append({QString("%1 · %2 · %3×%4").arg(displays.size() + 1).arg(screen->name())
+            .arg(screen->size().width()).arg(screen->size().height()),
+            [screen = QPointer<QScreen>(screen)](auto active, auto done) {
+                if (!active()) return;
+                if (!screen || !QGuiApplication::screens().contains(screen.data())) {
+                    done({{}, "所选显示器已断开，请重新选择"}); return;
+                }
+                auto image = screen->grabWindow(0).toImage();
+                image.setDevicePixelRatio(1);
+                if (image.isNull()) done({{}, "无法截取所选显示器"});
+                else done({std::move(image), {}});
+            }});
     }
+    return displays;
+}
 #endif
-    const auto capture = screens.at(index)->grabWindow(0);
-    if (capture.isNull()) { error = "无法捕获所选屏幕"; return {}; }
-    return capture.scaled(1280, 960, Qt::KeepAspectRatio, Qt::SmoothTransformation).toImage();
+
+QByteArray encodeScreenImage(const QImage& image) {
+    if (image.isNull()) return {};
+    // Keep the highest practical pixel count for UI text. Adapt JPEG quality and size to the transport cap before showing consent.
+    QImage scaled = image;
+    if (scaled.width() > 2560 || scaled.height() > 2560)
+        scaled = scaled.scaled(2560, 2560, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    for (int pass = 0; pass < 4; ++pass) {
+        for (int quality : {92, 82, 70}) {
+            QByteArray jpeg;
+            QBuffer buffer(&jpeg);
+            if (!buffer.open(QIODevice::WriteOnly) || !scaled.save(&buffer, "JPEG", quality)) return {};
+            if (!jpeg.isEmpty() && jpeg.size() <= screenImageLimit) return jpeg;
+        }
+        scaled = scaled.scaled(qMax(1, scaled.width() * 4 / 5), qMax(1, scaled.height() * 4 / 5),
+                               Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    return {};
 }
 
-bool openComputerUseHandoff() {
-#ifdef Q_OS_MACOS
-    QProcess app;
-    app.setStandardOutputFile(QProcess::nullDevice());
-    app.setStandardErrorFile(QProcess::nullDevice());
-    app.start("/usr/bin/open", {"-b", "com.openai.codex"});
-    if (app.waitForFinished(1200) && app.exitStatus() == QProcess::NormalExit && app.exitCode() == 0) return true;
-#endif
-    return QDesktopServices::openUrl(QUrl("https://learn.chatgpt.com/docs/computer-use"));
-}
 } // namespace bestie::starter

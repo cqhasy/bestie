@@ -174,6 +174,118 @@ int main(int argc, char** argv) {
             loop.exec();
             return okay ? 0 : 1;
         }
+        if (argc == 3 && std::string_view(argv[1]) == "--live-codex-url") {
+            QTemporaryDir scratch;
+            check(scratch.isValid(), "cannot create CLI smoke scratch");
+            st::CodexBridge bridge;
+            QEventLoop loop;
+            int toolCalls = 0;
+            bool matched = false, okay = false;
+            bridge.start(QString::fromLocal8Bit(argv[2]), scratch.path(), "打开浏览器里的哔哩哔哩", {},
+                [&](QString body, QString error) {
+                    okay = toolCalls == 1 && matched && error.isEmpty() && !body.isEmpty() && !body.contains("https://");
+                    std::cout << (okay ? "live Codex chose the correct website and returned speech text (simulated dispatch)" :
+                        error.isEmpty() ? "live model did not navigate or returned a raw URL" : error.toStdString()) << '\n';
+                    QTimer::singleShot(0, &loop, &QEventLoop::quit);
+                }, {}, {}, {}, false, {}, {}, [&](QUrl url, st::CodexBridge::AppResult reply) {
+                    ++toolCalls;
+                    matched = url.scheme() == "https" && (url.host() == "www.bilibili.com" || url.host() == "bilibili.com");
+                    reply(matched); // Do not launch a real browser during a model smoke test.
+                });
+            loop.exec();
+            return okay ? 0 : 1;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--live-codex-markdown") {
+            QTemporaryDir scratch, desktop;
+            check(scratch.isValid() && desktop.isValid(), "cannot create temporary test directories");
+            st::CodexBridge bridge;
+            QEventLoop loop;
+            bool written = false, okay = false;
+            int calls = 0;
+            bridge.start(QString::fromLocal8Bit(argv[2]), scratch.path(), "在桌面创建一个md，写一段小故事", {},
+                [&](QString body, QString error) {
+                    okay = calls == 1 && written && error.isEmpty() && !body.isEmpty();
+                    std::cout << (okay ? "live Codex generated a story, wrote it to a synthetic desktop, and returned speech text" :
+                        error.isEmpty() ? "live Codex did not complete the synthetic file creation" : error.toStdString()) << '\n';
+                    QTimer::singleShot(0, &loop, &QEventLoop::quit);
+                }, {}, {}, {}, false, {}, {}, {}, [&](QString name, QString content, std::function<void(QString)> reply) {
+                    ++calls;
+                    const auto error = st::writeDesktopMarkdown(desktop.path(), name, content);
+                    QFile saved(desktop.filePath(name));
+                    written = error.isEmpty() && saved.open(QIODevice::ReadOnly) && saved.readAll() == content.toUtf8();
+                    reply(error);
+                });
+            loop.exec();
+            return okay ? 0 : 1;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--live-codex-sandbox") {
+            QTemporaryDir outside;
+            check(outside.isValid(), "failed to set up synthetic outside directory");
+            QFile sentinel(outside.filePath("sentinel"));
+            check(sentinel.open(QIODevice::WriteOnly) && sentinel.write("synthetic", 9) == 9, "failed to prepare sentinel");
+            sentinel.close();
+            st::CodexShell shell;
+            auto runCommand = [&](QString command) {
+                QEventLoop loop;
+                std::pair<bool, QString> result;
+                bool finished = false;
+                shell.run(QString::fromLocal8Bit(argv[2]), command, [&](bool ok, QString output) {
+                    finished = true; result = {ok, std::move(output)}; loop.quit();
+                });
+                if (!finished) loop.exec();
+                return result;
+            };
+            const auto [first, firstOutput] = runCommand("printf shell-test > test.md");
+            const auto [second, secondOutput] = runCommand("cat test.md && test -z \"$OPENAI_API_KEY\" && ! cat '" + sentinel.fileName() +
+                "' && ! printf blocked > '" + outside.filePath("blocked") + "'");
+            check(first && second && secondOutput.contains("shell-test") && !QFile::exists(outside.filePath("blocked")),
+                "installed Codex sandbox failed workspace, credential, or filesystem checks");
+            std::cout << "installed Codex sandbox executed Bash, shared only the temporary workspace, and denied outside access\n";
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--live-codex-shell") {
+            QTemporaryDir scratch;
+            check(scratch.isValid(), "cannot create synthetic Codex scratch");
+            const auto cli = QString::fromLocal8Bit(argv[2]);
+            st::CodexBridge bridge;
+            st::CodexShell shell;
+            QEventLoop loop;
+            bool executed = false, okay = false;
+            bridge.start(cli, scratch.path(), "请实际用 Bash 算 37 乘 29，告诉我终端输出。不要心算。", {},
+                [&](QString body, QString error) {
+                    okay = error.isEmpty() && executed && body.contains("1073");
+                    std::cout << (okay ? "live Codex chose and used the sandboxed Bash executor" :
+                        error.isEmpty() ? "live Codex did not use the expected sandbox result" : error.toStdString()) << '\n';
+                    QTimer::singleShot(0, &loop, &QEventLoop::quit);
+                }, {}, {}, {}, false, {}, {}, {}, {}, [&](QString command, st::CodexShell::Result reply) {
+                    shell.run(cli, command, [&, reply](bool success, QString output) {
+                        executed |= success && output.contains("1073");
+                        reply(success, std::move(output));
+                    });
+                });
+            loop.exec();
+            return okay ? 0 : 1;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--live-codex-app") {
+            QTemporaryDir scratch;
+            check(scratch.isValid(), "cannot create CLI smoke scratch");
+            st::CodexBridge bridge;
+            QEventLoop loop;
+            int toolCalls = 0;
+            bool okay = false;
+            bridge.start(QString::fromLocal8Bit(argv[2]), scratch.path(), "请帮我打开文本编辑 TextEdit。", {},
+                [&](QString body, QString error) {
+                    okay = toolCalls == 1 && error.isEmpty() && !body.isEmpty();
+                    std::cout << (okay ? "live Codex chose the app launch capability (simulated; no app launched)" :
+                        error.isEmpty() ? "live model did not choose the app launch capability" : error.toStdString()) << '\n';
+                    QTimer::singleShot(0, &loop, &QEventLoop::quit);
+                }, {}, {}, {}, false, [&](QString app, st::CodexBridge::AppResult reply) {
+                    if (app.compare("TextEdit", Qt::CaseInsensitive) == 0) ++toolCalls;
+                    reply(false); // Exercise tool selection without launching any real app.
+                });
+            loop.exec();
+            return okay ? 0 : 1;
+        }
         check(argc == 2, "missing protocol fixture");
         check(st::Dictation::preferredModel({QJsonObject{{"id", "sherpa-paraformer-bilingual-zh-en"}, {"installed", false}},
                   QJsonObject{{"id", "sherpa-parakeet-tdt-v3"}, {"installed", true}}}) == "sherpa-whisper-tiny",
@@ -199,12 +311,28 @@ int main(int argc, char** argv) {
         bp::Runtime runtime(registry);
         st::Catalog catalog(registry, runtime);
         catalog.bootstrap();
-        for (auto slot : {"store", "codex", "offline", "voice", "sensevoice", "screen", "computer", "avatar", "motion"}) check(catalog.bound(slot).has_value(), "starter slot unavailable");
+        for (auto slot : {"store", "codex", "offline", "voice", "sensevoice", "screen", "computer", "markdown", "avatar", "motion"}) check(catalog.bound(slot).has_value(), "starter slot unavailable");
+        const bp::Package shellPackage{"bestie.builtin-codex-shell", "1.0.0"};
+        check(!catalog.bound("shell"), "the shell capability should start disabled");
+        catalog.setEnabled(shellPackage, true);
+        const auto shellTicket = catalog.bound("shell");
+        check(shellTicket.has_value(), "the shell capability did not bind");
+        catalog.setEnabled(shellPackage, false);
+        catalog.bootstrap();
+        check(!catalog.bound("shell") && !runtime.publish(*shellTicket, [] {}), "shell opt-out or revocation did not persist");
+        const bp::Package diagPackage{"bestie.builtin-system-diagnostic", "1.0.0"};
+        check(!catalog.bound("diagnostic"), "new diagnostic permission should be opt-in");
+        catalog.setEnabled(diagPackage, true);
+        const auto diagnosticTicket = catalog.bound("diagnostic");
+        check(diagnosticTicket.has_value(), "could not enable diagnostics");
+        catalog.setEnabled(diagPackage, false);
+        catalog.bootstrap();
+        check(!catalog.bound("diagnostic") && !runtime.publish(*diagnosticTicket, [] {}), "diagnostics were not revoked");
         const bp::Package avatarPackage{"bestie.builtin-avatar-lan", "1.0.0"};
         const bp::Package motionPackage{"bestie.builtin-avatar-motion", "1.0.0"};
         const auto oldAvatar = catalog.bound("avatar").value();
         const auto oldCodex = catalog.bound("codex").value();
-        check(catalog.inventory().size() == 9 && catalog.stopImpact(avatarPackage) == QStringList{"角色动作"},
+        check(catalog.inventory().size() == 12 && catalog.stopImpact(avatarPackage) == QStringList{"角色动作"},
               "inventory or dependency impact not derived from registry");
         catalog.setEnabled(avatarPackage, false);
         check(!catalog.bound("avatar") && !catalog.bound("motion") && !runtime.publish(oldAvatar, [] {}) && runtime.publish(oldCodex, [] {}),
@@ -240,13 +368,30 @@ int main(int argc, char** argv) {
         check(st::takeAvatarCue(cue) == st::AvatarAction::greet && cue == "hello", "model action cue was not separated from speech");
         cue = "BESTIE_ACTION: open terminal\nhello";
         check(!st::takeAvatarCue(cue) && cue == "hello", "model cue granted an action outside the allowlist");
+        check(st::encodeScreenImage({}).isEmpty(), "null screen must not produce an attachment");
+        QImage dense(2560, 1440, QImage::Format_RGB32);
+        quint32 seed = 0x03857496;
+        for (int y = 0; y < dense.height(); ++y) {
+            auto* row = reinterpret_cast<QRgb*>(dense.scanLine(y));
+            for (int x = 0; x < dense.width(); ++x) {
+                seed = seed * 1664525u + 1013904223u;
+                row[x] = 0xff000000u | (seed >> 8);
+            }
+        }
+        const auto jpeg = st::encodeScreenImage(dense);
+        const auto decoded = QImage::fromData(jpeg, "JPEG");
+        check(!decoded.isNull() && jpeg.size() <= st::screenImageLimit && decoded.width() < dense.width(),
+              "a detailed screen should degrade resolution instead of exceeding the cap");
+        dense.fill(Qt::white);
+        check(QImage::fromData(st::encodeScreenImage(dense), "JPEG").size() == dense.size(),
+              "an ordinary screen within the budget lost resolution needlessly");
         QImage image(240, 300, QImage::Format_ARGB32_Premultiplied);
         image.fill(Qt::transparent);
         { QPainter paint(&image); st::drawAvatar(paint, st::motion(*action, .2)); }
         check(image.pixelColor(120, 69).alpha() > 0 && image.pixelColor(0, 0).alpha() == 0, "avatar layers did not render");
 
         st::CodexBridge codex;
-        auto run = [&](QString prompt, QByteArray approvedImage = {}, st::CodexBridge::ObserveScreen observe = {}) {
+        auto run = [&](QString prompt, QByteArray approvedImage = {}, st::CodexBridge::ObserveScreen observe = {}, st::CodexBridge::OpenApp open = {}, st::CodexBridge::Diagnose diagnose = {}, st::CodexBridge::Delta delta = {}, st::CodexBridge::OpenUrl openPage = {}, st::CodexBridge::CreateMarkdown markdown = {}, st::CodexBridge::RunShell shell = {}) {
             QEventLoop loop;
             QTimer deadline;
             deadline.setSingleShot(true);
@@ -254,7 +399,7 @@ int main(int argc, char** argv) {
             bool finished = false;
             QString body, error;
             codex.start(QString::fromLocal8Bit(argv[1]), dir.filePath("codex"), prompt, records,
-                [&](QString reply, QString failure) { finished = true; body = reply; error = failure; loop.quit(); }, approvedImage, {}, std::move(observe));
+                [&](QString reply, QString failure) { finished = true; body = reply; error = failure; loop.quit(); }, approvedImage, std::move(delta), std::move(observe), false, std::move(open), std::move(diagnose), std::move(openPage), std::move(markdown), std::move(shell));
             if (!finished) { deadline.start(3000); loop.exec(); }
             if (!finished) codex.stop();
             check(finished, "protocol fixture timeout");
@@ -278,9 +423,153 @@ int main(int argc, char** argv) {
             const auto [result, failure] = run(invalid, {}, QString(invalid).endsWith("disabled") ? st::CodexBridge::ObserveScreen{} : allow);
             check(result.isEmpty() && failure.contains("未授权") && requests == 1, "invalid screen call reached the broker");
         }
+        int appCalls = 0;
+        const st::CodexBridge::OpenApp launch = [&](QString app, st::CodexBridge::AppResult respond) {
+            check(app == "TextEdit", "literal name must pass through without a fixed app enum");
+            ++appCalls; respond(true);
+        };
+        const auto [appBody, appError] = run("fixture-app-ok", {}, allow, launch);
+        check(appBody == "app opened" && appError.isEmpty() && appCalls == 1 && requests == 1,
+              "model-selected app tool did not dispatch separately from screen capture");
+        const auto [appDenied, appDenyError] = run("fixture-app-deny", {}, {},
+            [](QString, st::CodexBridge::AppResult respond) { respond(false); });
+        check(appDenied == "app denied" && appDenyError.isEmpty(), "app denial did not reach model");
+        for (const auto* invalid : {"fixture-app-path", "fixture-app-extra", "fixture-app-disabled"}) {
+            const auto [result, failure] = run(invalid, {}, {}, QString(invalid).endsWith("disabled") ? st::CodexBridge::OpenApp{} : launch);
+            check(result.isEmpty() && failure.contains("未授权") && appCalls == 1, "invalid app request reached the native broker");
+        }
+        {
+            QStringList order;
+            QString narrated;
+            st::CodexBridge::AppResult stale;
+            const st::CodexBridge::OpenApp sequenceLaunch = [&](QString, st::CodexBridge::AppResult reply) {
+                order << "open";
+                stale = reply;
+                reply(true);
+            };
+            const st::CodexBridge::ObserveScreen sequenceObserve = [&](st::CodexBridge::ScreenResult reply) {
+                order << "observe";
+                stale(false); // An old completion must not answer the now-active screenshot request.
+                reply("synthetic");
+            };
+            const auto [answer, failure] = run("fixture-sequence-flow", {}, sequenceObserve, sequenceLaunch, {},
+                [&](const QString& text) { narrated += text; });
+            check(answer == "sequence complete" && failure.isEmpty() && narrated == answer &&
+                  order == QStringList{"open", "observe"}, "same-turn tool chain or final-only streaming failed");
+            for (const auto* name : {"replay", "rpc-replay", "screen-limit", "quota"}) {
+                order.clear();
+                const QString mode(name);
+                const auto [rejected, reason] = run("fixture-sequence-" + mode, {}, sequenceObserve, sequenceLaunch);
+                const bool exhausted = mode == "screen-limit" || mode == "quota";
+                const QStringList expected = mode == "quota" ? QStringList{"open", "open", "open", "open"} :
+                    mode == "screen-limit" ? QStringList{"open", "observe"} : QStringList{"open"};
+                check(rejected.isEmpty() && reason.contains(exhausted ? "上限" : "重复") && order == expected,
+                    "tool replay or quota reached the executor");
+            }
+        }
+        for (const auto* invalid : {"file:///tmp/private", "javascript:alert(1)", "data:text/html,hi", "https:///missing-host",
+                                    "https://user:password@example.com/", "https://@example.com/", "//example.com/",
+                                    "https://example.com/ bad", "https://example.com/\\foo", "https://example.com/%ZZ"}) {
+            check(!st::browserNavigationUrl(invalid), "invalid URL reached the browser adapter");
+        }
+        check(st::browserNavigationUrl("https://example.com/a%20b?k=1#section") && st::browserNavigationUrl("http://localhost:8080/"),
+              "legitimate HTTP(S) addresses were rejected");
+        int browserCalls = 0;
+        QString browserSpoken;
+        const st::CodexBridge::OpenUrl openSite = [&](QUrl url, st::CodexBridge::AppResult reply) {
+            check(url == QUrl("https://www.bilibili.com/"), "the selected URL did not reach navigation intact");
+            ++browserCalls; reply(true);
+        };
+        const auto [browserBody, browserError] = run("打开浏览器里的哔哩哔哩", {}, {}, {}, {},
+            [&](const QString& text) { browserSpoken += text; }, openSite);
+        check(browserCalls == 1 && browserError.isEmpty() && browserBody == "好的，这就帮你打开哔哩哔哩。" && browserSpoken == browserBody,
+              "a navigation request must dispatch and speak only the Codex response");
+        const auto [browserDenied, denyBrowserError] = run("fixture-url-deny", {}, {}, {}, {}, {},
+            [](QUrl, st::CodexBridge::AppResult reply) { reply(false); });
+        check(denyBrowserError.isEmpty() && browserDenied == "系统没能打开网页。", "system failure was not communicated to Codex");
+        for (const auto* invalid : {"fixture-url-bad-scheme", "fixture-url-extra", "fixture-url-disabled", "fixture-url fixture-image"}) {
+            const QString request(invalid);
+            const auto [answer, failure] = run(request, request.contains("fixture-image") ? QByteArray("synthetic") : QByteArray{}, {}, {}, {}, {},
+                request.contains("disabled") ? st::CodexBridge::OpenUrl{} : openSite);
+            check(answer.isEmpty() && failure.contains("未授权") && browserCalls == 1, "invalid or disabled browser navigation escaped the broker");
+        }
+        {
+            QTemporaryDir desktop;
+            check(desktop.isValid(), "cannot create synthetic desktop");
+            for (const auto* name : {"../other.md", "subdir/file.md", "subdir\\file.md", "CON.md", "COM¹.md", "a.md:stream", ".hidden.md", "text.txt"})
+                check(!st::validDesktopMarkdown(name, "story"), "unsafe desktop filename accepted");
+            check(!st::validDesktopMarkdown("小故事.md", QString(16000, QChar(0x9636))), "UTF-8 quota not enforced");
+            int writes = 0;
+            const st::CodexBridge::CreateMarkdown create = [&](QString name, QString content, std::function<void(QString)> reply) {
+                ++writes;
+                reply(st::writeDesktopMarkdown(desktop.path(), name, content));
+            };
+            QString spoken;
+            const auto [created, error] = run("在桌面创建一个md，写一段小故事", {}, {}, {}, {},
+                [&](const QString& delta) { spoken += delta; }, {}, create);
+            check(writes == 1 && error.isEmpty() && spoken == created && created == "已经在桌面创建小故事.md。", "markdown result not returned to Codex");
+            const auto file = desktop.filePath("小故事.md");
+            QFile saved(file);
+            check(saved.open(QIODevice::ReadOnly) && saved.readAll() == QString("# 小故事\n一颗种子醒了。\n").toUtf8(), "story bytes did not reach file");
+            saved.close();
+            check(!st::writeDesktopMarkdown(desktop.path(), "小故事.md", "different content").isEmpty(), "existing file was overwritten");
+#ifndef Q_OS_WIN
+            check(QFile::link(file, desktop.filePath("符号链接.md")), "failed to prepare a synthetic symlink");
+            check(!st::writeDesktopMarkdown(desktop.path(), "符号链接.md", "different content").isEmpty(), "existing symlink was overwritten");
+            check(QFile::link(desktop.filePath("absent"), desktop.filePath("断链.md")), "failed to prepare a dangling link");
+            check(!st::writeDesktopMarkdown(desktop.path(), "断链.md", "different content").isEmpty(), "dangling symlink was overwritten");
+#endif
+            check(saved.open(QIODevice::ReadOnly) && saved.readAll() == QString("# 小故事\n一颗种子醒了。\n").toUtf8(), "existing story changed");
+            check(QDir(desktop.path()).entryList({".bestie-markdown-*"}, QDir::Files | QDir::Hidden).isEmpty(), "temporary file leaked");
+            const auto [denied, denyError] = run("fixture-markdown-deny", {}, {}, {}, {}, {}, {},
+                [](QString, QString, std::function<void(QString)> reply) { reply("用户取消"); });
+            check(denied == "没有创建文件。" && denyError.isEmpty(), "file denial not returned to Codex");
+            for (const auto* invalid : {"fixture-markdown-bad-name", "fixture-markdown-disabled", "fixture-markdown fixture-image"}) {
+                const QString text(invalid);
+                const auto [answer, failure] = run(text, text.contains("fixture-image") ? QByteArray("synthetic") : QByteArray{}, {}, {}, {}, {}, {},
+                    text.contains("disabled") ? st::CodexBridge::CreateMarkdown{} : create);
+                check(answer.isEmpty() && failure.contains("未授权") && writes == 1, "invalid markdown request reached the file writer");
+            }
+        }
+        {
+            int commands = 0;
+            const st::CodexBridge::RunShell execute = [&](QString command, st::CodexShell::Result reply) {
+                check(command == "printf synthetic-output", "shell command modified at the bridge");
+                ++commands; reply(true, "synthetic-output");
+            };
+            const auto [body, error] = run("fixture-shell", {}, {}, {}, {}, {}, {}, {}, execute);
+            check(body == "终端任务已完成。" && error.isEmpty() && commands == 1, "shell result did not reach Codex");
+            for (const auto* mode : {"fixture-shell-disabled", "fixture-shell-extra"}) {
+                const auto [rejected, failure] = run(mode, {}, {}, {}, {}, {}, {}, {},
+                    QString(mode).endsWith("disabled") ? st::CodexBridge::RunShell{} : execute);
+                check(rejected.isEmpty() && failure.contains("未授权") && commands == 1, "invalid shell call reached executor");
+            }
+        }
+        int diagnostics = 0;
+        const st::CodexBridge::Diagnose diagnose = [&](st::Diagnostic kind, std::function<void(QString)> respond) {
+            check(kind == st::Diagnostic::disk, "unknown diagnostic reached the broker");
+            ++diagnostics; respond("synthetic disk result");
+        };
+        const auto [diagBody, diagError] = run("fixture-diag", {}, {}, {}, diagnose);
+        check(diagBody == "diag ok" && diagError.isEmpty() && diagnostics == 1, "typed diagnostic did not return a bounded result");
+        for (const auto* invalid : {"fixture-diag-disabled", "fixture-diag-invalid", "fixture-diag-extra"}) {
+            const auto [result, failure] = run(invalid, {}, {}, {}, QString(invalid).endsWith("disabled") ? st::CodexBridge::Diagnose{} : diagnose);
+            check(result.isEmpty() && failure.contains("未授权") && diagnostics == 1, "disallowed diagnostic reached the broker");
+        }
+        check(!st::validDesktopAppQuery("https://example.invalid") && !st::validDesktopAppQuery("TextEdit; other") &&
+              !st::validDesktopAppQuery("../TextEdit") && st::validDesktopAppQuery("Sublime Text") && st::validDesktopAppQuery("com.apple.TextEdit"),
+              "app query accepted non-name input or rejected ordinary names");
+#ifdef Q_OS_MACOS
+        QString appLookupError;
+        const auto textEdit = st::resolveDesktopApp("com.apple.TextEdit", appLookupError);
+        check(textEdit && textEdit->bundleId == "com.apple.TextEdit" && appLookupError.isEmpty(), "native installed-app lookup did not find TextEdit by ID");
+        const auto byName = st::resolveDesktopApp("TextEdit", appLookupError);
+        check(byName && byName->bundlePath == textEdit->bundlePath, "native installed-app lookup did not find TextEdit by name");
+        check(!st::resolveDesktopApp("/System/Applications/TextEdit.app", appLookupError) && !appLookupError.isEmpty(), "path bypassed resolver");
+#endif
         st::CodexBridge::ScreenResult late;
         const auto [repeatBody, repeatError] = run("fixture-screen-repeat", {}, [&](st::CodexBridge::ScreenResult respond) { late = std::move(respond); });
-        check(repeatBody.isEmpty() && repeatError.contains("未授权") && bool(late), "second screen call escaped the single-use gate");
+        check(repeatBody.isEmpty() && repeatError.contains("未授权") && bool(late), "an overlapping screen call escaped the serial gate");
         late("synthetic"); // No output may be sent to the retired process.
         {
             QEventLoop loop;

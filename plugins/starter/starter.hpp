@@ -6,6 +6,8 @@
 #include <QJsonArray>
 #include <QObject>
 #include <QString>
+#include <QList>
+#include <QUrl>
 
 class QPainter;
 
@@ -43,16 +45,56 @@ private:
     QString file_;
 };
 
+struct DesktopApp { QString label, bundlePath, bundleId; };
+bool validDesktopAppQuery(const QString& query);
+std::optional<DesktopApp> resolveDesktopApp(const QString& query, QString& error);
+bool nativeAppLaunchAvailable();
+void launchDesktopApp(const DesktopApp& app, std::function<void(bool)> completed);
+std::optional<QUrl> browserNavigationUrl(const QString& input);
+// True means the system accepted the dispatch, not that the page loaded.
+bool openDesktopWebPage(const QUrl& url);
+
+inline constexpr qsizetype desktopMarkdownLimit = 16 * 1024;
+bool validDesktopMarkdown(const QString& name, const QString& content);
+QString desktopMarkdownDirectory();
+// Empty on success, otherwise a user-facing reason. The directory is chosen by the host, not the model.
+QString writeDesktopMarkdown(const QString& directory, const QString& name, const QString& content);
+
+enum class Diagnostic { system, disk };
+std::optional<Diagnostic> desktopDiagnostic(const QString& id);
+QString desktopDiagnosticName(Diagnostic kind);
+QString runDesktopDiagnostic(Diagnostic kind);
+
+bool validShellCommand(const QString& command);
+bool codexShellAvailable();
+class CodexShell : public QObject {
+public:
+    using Result = std::function<void(bool, QString)>;
+    explicit CodexShell(QObject* parent = nullptr);
+    ~CodexShell() override;
+    void run(const QString& executable, const QString& command, Result result);
+    void stop();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 class CodexBridge : public QObject {
 public:
     using Reply = std::function<void(QString, QString)>; // body, error
     using Delta = std::function<void(const QString&)>; // confirmed reply text, in order
     using ScreenResult = std::function<void(QByteArray)>; // approved JPEG, or empty for denial/unavailable
     using ObserveScreen = std::function<void(ScreenResult)>;
+    using AppResult = std::function<void(bool)>;
+    using OpenApp = std::function<void(QString, AppResult)>;
+    using OpenUrl = std::function<void(QUrl, AppResult)>;
+    using CreateMarkdown = std::function<void(QString, QString, std::function<void(QString)>)>; // filename, content, result error
+    using RunShell = std::function<void(QString, CodexShell::Result)>;
+    using Diagnose = std::function<void(Diagnostic, std::function<void(QString)>)>;
     explicit CodexBridge(QObject* parent = nullptr);
     ~CodexBridge() override;
     void start(QString executable, QString scratch, QString input, QJsonArray recent, Reply finish, QByteArray approvedImage = {}, Delta delta = {},
-               ObserveScreen observeScreen = {}, bool voiceInput = false);
+               ObserveScreen observeScreen = {}, bool voiceInput = false, OpenApp openApp = {}, Diagnose diagnose = {}, OpenUrl openUrl = {}, CreateMarkdown createMarkdown = {}, RunShell runShell = {});
     void stop();
 private:
     struct Impl;
@@ -154,7 +196,21 @@ std::optional<AvatarAction> takeAvatarCue(QString& body);
 void drawAvatar(QPainter& painter, const Pose& pose);
 enum class SystemPermission { microphone, screen };
 bool openPrivacySettings(SystemPermission permission);
-QImage captureScreenAt(int displayIndex, QString& error, bool& permissionDenied);
-bool openComputerUseHandoff();
+struct ScreenCapture {
+    QImage image;
+    QString error;
+};
+using CancelScreenSelection = std::function<void()>;
+CancelScreenSelection captureMacForeground(std::function<bool()> active, std::function<void(ScreenCapture)> completed);
+CancelScreenSelection selectMacScreen(std::function<bool()> active, std::function<void(ScreenCapture)> completed);
+struct DisplayCapture {
+    QString label;
+    // Start only after the user selects this display. A false guard cancels
+    // work between asynchronous platform steps; completion is on the UI thread.
+    std::function<void(std::function<bool()>, std::function<void(ScreenCapture)>)> capture;
+};
+QList<DisplayCapture> screenDisplays();
+inline constexpr qsizetype screenImageLimit = 512 * 1024;
+QByteArray encodeScreenImage(const QImage&);
 
 } // namespace bestie::starter

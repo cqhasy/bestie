@@ -16,8 +16,11 @@ constexpr std::array entries{
     Entry{"codex", "codex-bridge", "harness.v1", nullptr, nullptr, "Codex", "回复", "用本机 Codex CLI 生成回复；所用模型可能在远端。"},
     Entry{"offline", "local-llama", "harness.v1", nullptr, nullptr, "本地模型", "回复", "仅本机回复与 Codex 失败回退，需配置 llama-server 和 GGUF。"},
     Entry{"voice", "voicestudio", "tts.v1", nullptr, nullptr, "VoiceStudio", "语音", "连接本机 VoiceStudio：音色、试听和朗读，可作兼容听写来源。"},
-    Entry{"screen", "screen-preview", "screen.v1", nullptr, nullptr, "屏幕观察", "能力", "手动选屏、预览；确认后才发送截图。"},
-    Entry{"computer", "computer-handoff", "computer-handoff.v1", nullptr, nullptr, "Computer Use 交接", "能力", "打开官方客户端或说明，不在 Bestie 中执行电脑操作。"},
+    Entry{"screen", "screen-preview", "screen.v1", nullptr, nullptr, "屏幕观察", "能力", "手动预览，或在 macOS 预授权后自动查看当前窗口一次。Bestie 不保存截图。"},
+    Entry{"computer", "computer-handoff", "computer-handoff.v1", nullptr, nullptr, "打开应用与网页", "能力", "由当前助手调用：用默认浏览器打开网址；macOS 也可按名称打开应用，不接管应用界面。"},
+    Entry{"diagnostic", "system-diagnostic", "diagnostic.v1", nullptr, nullptr, "本机诊断", "能力", "确认后查询系统版本、架构或剩余磁盘空间，不执行 shell。默认停用。"},
+    Entry{"markdown", "desktop-markdown", "desktop-markdown.v1", nullptr, nullptr, "桌面 Markdown", "能力", "确认文件名和正文后只在系统桌面新建 Markdown 文件，不覆盖或修改已有文件。"},
+    Entry{"shell", "codex-shell", "shell.v1", nullptr, nullptr, "Codex 沙箱终端", "能力", "默认停用；macOS 在临时工作区运行 Bash，不联网、不访问任意桌面文件。"},
     Entry{"avatar", "avatar-lan", "avatar.v1", nullptr, nullptr, "岚", "外观", "桌面半身角色；停用会同时关闭依赖它的动作。"},
     Entry{"sensevoice", "sensevoice-asr", "asr.v1", nullptr, nullptr, "SenseVoiceSmall 本机听写", "语音", "独立的中英多语听写，不依赖 VoiceStudio，不发送原始音频。"},
     Entry{"motion", "avatar-motion", "avatar-motion.v1", "avatar", "avatar.v1", "角色动作", "外观", "岚的眨眼、挥手和讲话动作，依赖已启用的角色。"},
@@ -40,12 +43,13 @@ void Catalog::bootstrap() {
         return std::ranges::find(config.bindings, plugin::Binding{std::string(e.slot), identity(e), "main"}) != config.bindings.end();
     };
     const bool addOffline = missing(entries[2]) && std::ranges::all_of(entries, [&](const Entry& e) {
-        return e.slot == "offline" || e.slot == "sensevoice" || has(e);
+        return e.slot == "offline" || e.slot == "sensevoice" || e.slot == "diagnostic" || e.slot == "markdown" || e.slot == "shell" || has(e);
     });
     const bool voiceWasEnabled = has(entries[3]);
+    const bool desktopWasEnabled = has(entries[1]) && has(entries[5]);
     bool bind = false;
     for (const auto& e : entries) {
-        if (!fresh && !(addOffline && e.slot == "offline") && !(e.slot == "sensevoice" && missing(e))) continue;
+        if (!fresh && !(addOffline && e.slot == "offline") && !((e.slot == "sensevoice" || e.slot == "diagnostic" || e.slot == "markdown" || e.slot == "shell") && missing(e))) continue;
         const auto package = identity(e);
         QJsonObject contribution{{"id", "main"}, {"interface", e.contract}};
         if (e.need) contribution["requires"] = QJsonArray{QJsonObject{{"slot", e.need}, {"interface", e.needContract}}};
@@ -54,8 +58,10 @@ void Catalog::bootstrap() {
         registry_.install(QJsonDocument(manifest).toJson(QJsonDocument::Compact).toStdString());
         // Upgrades must not re-enable a previously disabled provider, nor
         // enable microphone features if the old setup disabled voice entirely.
-        if (fresh || e.slot == "offline" || (voiceWasEnabled &&
-            std::ranges::none_of(config.bindings, [&](const auto& b) { return b.slot == e.slot; }))) {
+        if (e.slot == "diagnostic" || e.slot == "shell") continue; // New permission is opt-in even in a fresh installation.
+        const bool enableOnUpgrade = e.slot == "markdown" ? desktopWasEnabled : voiceWasEnabled;
+        if ((fresh || e.slot == "offline" || enableOnUpgrade) &&
+            std::ranges::none_of(config.bindings, [&](const auto& b) { return b.slot == e.slot; })) {
             config.bindings.push_back({std::string(e.slot), package, "main"});
             bind = true;
         }
