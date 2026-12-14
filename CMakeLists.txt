@@ -61,16 +61,21 @@ if(BESTIE_BUILD_DESKTOP)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Widgets Network Multimedia WebSockets)
     add_library(bestie_starter_plugins
         plugins/starter/catalog.cpp plugins/starter/json_store.cpp plugins/starter/codex.cpp
-        plugins/starter/voice.cpp plugins/starter/voice_endpoint.cpp plugins/starter/dictation.cpp plugins/starter/sensevoice.cpp plugins/starter/local_model.cpp plugins/starter/avatar.cpp plugins/starter/screen.cpp plugins/starter/desktop_tools.cpp plugins/starter/desktop_markdown.cpp plugins/starter/codex_shell.cpp)
+        plugins/starter/voice.cpp plugins/starter/voice_endpoint.cpp plugins/starter/dictation.cpp plugins/starter/sensevoice.cpp plugins/starter/local_model.cpp plugins/starter/avatar.cpp plugins/starter/lan_renderer.cpp plugins/starter/pet_interaction.cpp plugins/starter/screen.cpp plugins/starter/desktop_tools.cpp plugins/starter/desktop_markdown.cpp plugins/starter/codex_shell.cpp)
+    qt_add_resources(bestie_starter_plugins "lan_mesh" PREFIX "/bestie/starter"
+        BASE "plugins/starter/assets" FILES "plugins/starter/assets/lan-mesh.json")
     target_include_directories(bestie_starter_plugins PUBLIC plugins/starter)
-    target_link_libraries(bestie_starter_plugins PUBLIC bestie_plugin_host Qt6::Core Qt6::Gui PRIVATE Qt6::Network Qt6::Multimedia Qt6::WebSockets)
+    target_link_libraries(bestie_starter_plugins PUBLIC bestie_plugin_host Qt6::Core Qt6::Gui PRIVATE Qt6::Widgets Qt6::Network Qt6::Multimedia Qt6::WebSockets)
     if(APPLE)
         enable_language(OBJCXX)
-        target_sources(bestie_starter_plugins PRIVATE plugins/starter/microphone_macos.mm plugins/starter/screen_macos.mm plugins/starter/desktop_tools_macos.mm)
-        set_source_files_properties(plugins/starter/screen_macos.mm plugins/starter/desktop_tools_macos.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+        target_sources(bestie_starter_plugins PRIVATE plugins/starter/microphone_macos.mm plugins/starter/screen_macos.mm plugins/starter/desktop_tools_macos.mm plugins/starter/pet_quick_material_macos.mm)
+        set_source_files_properties(plugins/starter/screen_macos.mm plugins/starter/desktop_tools_macos.mm plugins/starter/pet_quick_material_macos.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
         target_link_libraries(bestie_starter_plugins PRIVATE "-framework CoreGraphics" "-framework CoreMedia" "-framework CoreVideo" "-framework AVFoundation" "-framework AppKit" "-weak_framework ScreenCaptureKit")
     endif()
-    set(BESTIE_DESKTOP_SOURCES apps/desktop/main.cpp apps/desktop/pet_window.cpp apps/desktop/plugin_page.cpp)
+    set(BESTIE_DESKTOP_SOURCES apps/desktop/main.cpp apps/desktop/pet_window.cpp apps/desktop/plugin_page.cpp apps/desktop/settings_style.cpp)
+    if(APPLE)
+        list(APPEND BESTIE_DESKTOP_SOURCES apps/desktop/pet_window_macos.mm)
+    endif()
     # Only this checkout's canonical build may produce a Finder/Launchpad app.
     # Other build directories compile the same desktop code as a raw executable.
     set(bestie_macos_bundle OFF)

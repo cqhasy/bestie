@@ -1,6 +1,9 @@
 #include "starter.hpp"
 #include "pet_window.hpp"
+#include "pet_window_hit.hpp"
+#include "pet_interaction.hpp"
 #include "plugin_page.hpp"
+#include "settings_style.hpp"
 
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -9,12 +12,15 @@
 #include <QMouseEvent>
 #include <QAbstractButton>
 #include <QTemporaryDir>
-#include <QTreeWidget>
+#include <QAbstractItemView>
+#include <QProcess>
 #include <iostream>
 #endif
 #include <QMenu>
 #include <QSystemTrayIcon>
-#include <QTabWidget>
+#include <QStackedWidget>
+#include <QStyleHints>
+#include <QListWidget>
 #include <QPixmap>
 #include <QPointer>
 #include <QWidget>
@@ -35,6 +41,7 @@
 #include <QMessageBox>
 #include <QAbstractButton>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScreen>
@@ -49,6 +56,7 @@
 
 namespace st = bestie::starter;
 namespace bp = bestie::plugin;
+using Call = st::PetInteraction::Call;
 
 namespace {
 class Desktop : public QWidget {
@@ -57,11 +65,11 @@ public:
         : runtime_(runtime), catalog_(catalog), base_(base), store_(base + "/records.json"),
           senseVoice_(base + "/models/sensevoice-small-int8") {
         setObjectName("chatWindow");
-        setWindowTitle("与岚对话 · Bestie"); resize(550, 400);
+        setWindowTitle("对话历史 · Bestie"); resize(550, 400);
         auto* chat = new QVBoxLayout(this);
         chat->setContentsMargins(18, 16, 18, 16);
         auto* heading = new QHBoxLayout;
-        auto* title = new QLabel("与岚对话");
+        auto* title = new QLabel("对话历史");
         auto font = title->font(); font.setPointSize(17); font.setBold(true); title->setFont(font);
         heading->addWidget(title); heading->addStretch();
         auto* settingsButton = new QPushButton("设置…"); settingsButton->setObjectName("chatSettings"); heading->addWidget(settingsButton);
@@ -69,28 +77,56 @@ public:
         chat->addLayout(heading);
 
         preferences_.setObjectName("settingsWindow");
-        preferences_.setWindowTitle("Bestie 设置"); preferences_.resize(630, 480);
-        auto* preferenceLayout = new QVBoxLayout(&preferences_);
-        tabs_ = new QTabWidget; preferenceLayout->addWidget(tabs_);
-        auto* general = new QWidget; general->setObjectName("generalSettings");
-        auto* generalLayout = new QVBoxLayout(general);
-        auto* description = new QLabel("Codex 使用本机 CLI 配置，可能请求远程模型。\n本机模式不会启动 Codex；图像发送可在下方单独设置。");
-        description->setWordWrap(true); generalLayout->addWidget(description);
-        auto* config = new QFormLayout;
-        config->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-        generalLayout->addLayout(config);
-        generalState_ = new QLabel; generalState_->setWordWrap(true);
-        generalLayout->addWidget(generalState_);
-        generalLayout->addStretch(); tabs_->addTab(general, "通用");
-        plugins_ = new PluginPage(catalog_);
-        tabs_->addTab(plugins_, "插件");
+        preferences_.setWindowTitle("设置 · Bestie");
+        preferences_.setMinimumSize(680, 460); preferences_.resize(870, 610);
+        auto* preferenceLayout = new QHBoxLayout(&preferences_);
+        preferenceLayout->setContentsMargins(0, 0, 0, 0); preferenceLayout->setSpacing(0);
+        auto* rail = new QWidget; rail->setObjectName("settingsRail"); rail->setAttribute(Qt::WA_StyledBackground);
+        rail->setFixedWidth(152);
+        auto* navigation = new QVBoxLayout(rail); navigation->setContentsMargins(12, 23, 12, 16); navigation->setSpacing(9);
+        navigation->addWidget(desktopStyle::label("设置", "brand"));
+        navigation->addSpacing(6);
+        settingsNav_ = new QListWidget; settingsNav_->setObjectName("settingsNavigation");
+        settingsNav_->setAccessibleName("设置分类");
+        settingsNav_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        settingsNav_->addItems({"通用", "插件市场", "语音", "隐私"});
+        navigation->addWidget(settingsNav_, 1);
+        preferenceLayout->addWidget(rail);
+        tabs_ = new QStackedWidget; tabs_->setObjectName("settingsPages"); preferenceLayout->addWidget(tabs_, 1);
+        connect(settingsNav_, &QListWidget::currentRowChanged, this, [this](int index) {
+            if (index < 0) return;
+            tabs_->setCurrentIndex(index);
+            if (index == 1) plugins_->reload();
+        });
+        QVBoxLayout *generalLayout{}, *voiceLayout{}, *privacyLayout{};
+        auto* general = desktopStyle::page("generalSettings", "通用", "管理桌面上的 Bestie 和它的回复来源。", generalLayout);
+        auto* generalRows = desktopStyle::group(*generalLayout);
+        auto* showRole = new QPushButton("显示角色"); showRole->setObjectName("showDesktopRole");
+        connect(showRole, &QPushButton::clicked, this, [this] { showPet(); });
+        desktopStyle::row(*generalRows, "桌面角色", desktopStyle::label("拖动移动，按住 Shift 拖动可旋转视角。", "muted"), showRole);
+        auto* browse = new QPushButton("浏览回复插件");
+        connect(browse, &QPushButton::clicked, this, [this] { openSettings(1); plugins_->browse("回复"); });
+        auto* local = new QPushButton("切回本机"); local->setObjectName("useLocalReply");
+        connect(local, &QPushButton::clicked, this, [this] { setReplySource(false); });
+        auto* replyControls = new QWidget;
+        auto* replyActions = new QHBoxLayout(replyControls); replyActions->setContentsMargins(0, 0, 0, 0); replyActions->setSpacing(6);
+        replyActions->addWidget(local); replyActions->addWidget(browse);
+        generalState_ = desktopStyle::label({}, "muted");
+        desktopStyle::row(*generalRows, "回复来源", generalState_, replyControls);
+        generalLayout->addStretch(); tabs_->addWidget(general);
+        plugins_ = new PluginPage(catalog_); tabs_->addWidget(plugins_);
         plugins_->configurationChanged = [this] { updateBindings(); };
-        auto* voiceSettings = new QWidget; voiceSettings->setObjectName("voiceSettings");
-        auto* voiceLayout = new QVBoxLayout(voiceSettings);
-        auto* voiceForm = new QFormLayout;
-        voiceLayout->addLayout(voiceForm); voiceLayout->addStretch();
-        tabs_->addTab(voiceSettings, "语音");
-        auto* cliRow = new QHBoxLayout;
+        plugins_->configurePlugin = [this](const auto& key) { configureReplyPlugin(key); };
+        tabs_->addWidget(desktopStyle::page("voiceSettings", "语音", "调整通话使用的声音、听写和麦克风。", voiceLayout));
+        auto* audioRows = desktopStyle::group(*voiceLayout);
+        voiceLayout->addStretch();
+        tabs_->addWidget(desktopStyle::page("privacySettings", "隐私", "决定 Bestie 可以使用哪些上下文，以及数据发送到哪里。", privacyLayout));
+        auto* privacyRows = desktopStyle::group(*privacyLayout);
+        settingsNav_->setCurrentRow(0);
+        desktopStyle::apply(preferences_);
+        connect(qApp->styleHints(), &QStyleHints::colorSchemeChanged, &preferences_, [this] {
+            QTimer::singleShot(0, &preferences_, [this] { desktopStyle::apply(preferences_); desktopStyle::apply(*this); });
+        });
         auto detectedCli = QStandardPaths::findExecutable("codex");
 #ifdef Q_OS_MACOS
         if (detectedCli.isEmpty()) {
@@ -100,110 +136,65 @@ public:
             }
         }
 #endif
-        cli_ = new QLineEdit(settings_.value("codexExecutable", detectedCli).toString());
-        auto* choose = new QPushButton("选文件"); cliRow->addWidget(cli_); cliRow->addWidget(choose); config->addRow("Codex CLI", cliRow);
-        connect(choose, &QPushButton::clicked, this, [this] {
-            const auto path = QFileDialog::getOpenFileName(this, "选择可信的 Codex CLI 可执行文件", cli_->text());
-            if (!path.isEmpty()) cli_->setText(path);
-        });
-        connect(cli_, &QLineEdit::textChanged, this, [this] { approved_ = false; if (busy_ || capabilityDecline_) stopTurn(); });
-        connect(cli_, &QLineEdit::editingFinished, this, [this] { settings_.setValue("codexExecutable", cli_->text().trimmed()); });
-        auto* voiceRow = new QHBoxLayout;
-        profile_ = new QComboBox; profile_->addItem("不朗读", QString()); voiceRow->addWidget(profile_, 1);
+        cliExecutable_ = settings_.value("codexExecutable", detectedCli).toString();
+        externalReply_ = settings_.value("replySource").toString() == "codex" && catalog_.bound("codex").has_value();
+        auto* voiceControls = new QWidget;
+        auto* voiceRow = new QHBoxLayout(voiceControls); voiceRow->setContentsMargins(0, 0, 0, 0); voiceRow->setSpacing(6);
+        profile_ = desktopStyle::choice("voiceProfile", "朗读音色", 154);
+        profile_->addItem("不朗读", QString()); profile_->setFixedWidth(154); voiceRow->addWidget(profile_);
         auto* refresh = new QPushButton("刷新"); voiceRow->addWidget(refresh);
         auto* preview = new QPushButton("试听"); voiceRow->addWidget(preview);
-        voiceForm->addRow("VoiceStudio 音色", voiceRow);
-        asrModel_ = new QComboBox; asrModel_->setObjectName("dictationModel");
-        asrModel_->addItem("自动 · 优先 SenseVoiceSmall", QString());
-        voiceForm->addRow("听写模型", asrModel_);
-        asrState_ = new QLabel("正在查询本机听写模型…"); asrState_->setWordWrap(true);
-        voiceForm->addRow(asrState_);
+        voiceState_ = desktopStyle::label("等待连接本机 VoiceStudio", "muted");
+        desktopStyle::row(*audioRows, "朗读音色", voiceState_, voiceControls);
+        asrModel_ = desktopStyle::choice("dictationModel", "听写模型", 202);
+        asrModel_->setFixedWidth(202); asrModel_->addItem("自动选择", QString());
+        asrState_ = desktopStyle::label("正在查询本机听写模型…", "muted");
+        desktopStyle::row(*audioRows, "听写模型", asrState_, asrModel_);
         connect(asrModel_, &QComboBox::currentIndexChanged, this, [this] {
             if (voiceSession_) stopTurn();
             settings_.setValue("dictationModel", asrModel_->currentData().toString());
             updateAsrStatus();
         });
 #if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
-        auto* microphoneSettings = new QPushButton("打开麦克风隐私设置…");
-        voiceForm->addRow(microphoneSettings);
+        auto* microphoneSettings = new QPushButton("系统设置…");
+        microphoneSettings->setAccessibleName("打开麦克风隐私设置");
+        desktopStyle::row(*audioRows, "麦克风", desktopStyle::label("原始录音留在本机。", "muted"), microphoneSettings);
         connect(microphoneSettings, &QPushButton::clicked, this, [this] {
             openPermissionSettings(st::SystemPermission::microphone, &preferences_);
         });
 #endif
-        voiceState_ = new QLabel("等待连接本机 VoiceStudio"); voiceState_->setWordWrap(true); voiceForm->addRow(voiceState_);
         connect(refresh, &QPushButton::clicked, this, [this] { refreshVoices(); refreshDictation(); });
-        connect(profile_, &QComboBox::currentIndexChanged, this, [this] { settings_.setValue("voiceId", profileId()); });
+        connect(profile_, &QComboBox::currentIndexChanged, this, [this] {
+            if (voiceSession_) stopTurn();
+            settings_.setValue("voiceId", profileId());
+        });
         connect(preview, &QPushButton::clicked, this, [this] {
             if (!busy_ && !recording_) playText("你好，我是岚。很高兴见到你。", serial_);
         });
-        config->addRow("", history_ = new QCheckBox("把最多 3 轮本地对话片段交给 Codex"));
-        mode_ = new QComboBox; mode_->addItems({"Codex · 统一对话与任务", "仅本机 · llama.cpp"});
-        mode_->setCurrentIndex(settings_.value("localMode", !QFileInfo(cli_->text()).isExecutable()).toBool() ? 1 : 0);
-        config->addRow("回复模式", mode_);
-        localFallback_ = new QCheckBox("Codex 在回复或执行前失败时，允许用本机模型答复");
+        history_ = desktopStyle::toggle("允许外部回复使用对话片段");
+        desktopStyle::row(*privacyRows, "外部回复可引用历史", desktopStyle::label("历史保存在本机；开启后，外部回复插件可使用最多 3 轮对话片段。", "muted"), history_);
+        localFallback_ = desktopStyle::toggle("允许回退到本机");
         localFallback_->setObjectName("allowLocalFallback");
         localFallback_->setChecked(settings_.value("allowLocalFallback", false).toBool());
-        config->addRow("可选回退", localFallback_);
-        connect(localFallback_, &QCheckBox::toggled, this, [this](bool enabled) {
-            settings_.setValue("allowLocalFallback", enabled);
-        });
+        desktopStyle::row(*privacyRows, "允许回退到本机", desktopStyle::label("仅在外部回复尚未产生内容、也未执行操作时回退。", "muted"), localFallback_);
+        connect(localFallback_, &QCheckBox::toggled, this, [this](bool enabled) { settings_.setValue("allowLocalFallback", enabled); });
 #if defined(Q_OS_MACOS) || defined(BESTIE_DESKTOP_SURFACE_TEST)
-        automaticScreen_ = new QCheckBox("允许 Codex 按本轮请求自动查看当前窗口一次");
+        automaticScreen_ = desktopStyle::toggle("允许请求时直接看屏");
         automaticScreen_->setObjectName("automaticScreenObservation");
         automaticScreen_->setChecked(settings_.value("automaticScreenObservation", false).toBool());
-        config->addRow("屏幕观察", automaticScreen_);
-        auto* screenHint = new QLabel("只在你明确要求看屏时使用，图像会交给 CLI 配置的模型（可能是远程）；不保存截图。Bestie 在最前面时看它后面的首个普通窗口。关闭后恢复预览和逐次确认。");
-        screenHint->setWordWrap(true);
-        config->addRow(screenHint);
+        desktopStyle::row(*privacyRows, "请求时直接看屏", desktopStyle::label(
+            "仅在你明确要求时抓取一帧交给模型，不保存。关闭后，先预览并逐次确认。", "muted"), automaticScreen_);
         connect(automaticScreen_, &QCheckBox::toggled, this, [this](bool enabled) {
             settings_.setValue("automaticScreenObservation", enabled);
             if (!enabled && pendingCapability_ == "screen") declineCapability();
         });
 #endif
-        connect(mode_, &QComboBox::currentIndexChanged, this, [this] { settings_.setValue("localMode", onlyLocal()); stopTurn(); });
-        auto* offlineRow = new QHBoxLayout;
-        auto* offline = new QPushButton("选择本地模型…"); offlineRow->addWidget(offline);
-#ifdef Q_OS_MACOS
-        auto* reuse = new QPushButton("使用阿角的离线模型…"); offlineRow->addWidget(reuse);
-        connect(reuse, &QPushButton::clicked, this, [this] {
-            const auto bundle = QFileDialog::getExistingDirectory(this, "选择你信任的阿角语音.app（只引用模型，不复制数据）",
-                "/Applications", QFileDialog::ShowDirsOnly | QFileDialog::DontUseNativeDialog);
-            if (bundle.isEmpty()) return;
-            setLocalFiles(bundle + "/Contents/Helpers/llama-server", bundle + "/Contents/Resources/runtime/Qwen3-0.6B-Q8_0.gguf");
-        });
-#endif
-        config->addRow("离线", offlineRow);
-        connect(offline, &QPushButton::clicked, this, [this] {
-            const auto selected = QFileDialog::getOpenFileName(this, "选择已验证的 llama-server 可执行文件", localExe());
-            if (selected.isEmpty()) return;
-            const auto model = QFileDialog::getOpenFileName(this, "选择本机 GGUF 模型", localWeights(), "GGUF (*.gguf)");
-            if (!model.isEmpty()) setLocalFiles(selected, model);
-        });
+        privacyLayout->addStretch();
+        desktopStyle::apply(*this);
         transcript_ = new QPlainTextEdit; transcript_->setReadOnly(true); transcript_->setMaximumBlockCount(300); chat->addWidget(transcript_, 1);
-        auto* inputRow = new QHBoxLayout; chat->addLayout(inputRow);
-        input_ = new QLineEdit; input_->setMaxLength(1500); input_->setPlaceholderText("输入一句话，或 /挥手…"); inputRow->addWidget(input_);
-        auto* send = new QPushButton("发送"); inputRow->addWidget(send);
-        auto* stop = new QPushButton("停止"); inputRow->addWidget(stop);
-        connect(send, &QPushButton::clicked, this, [this] { sendTurn(); });
-        connect(input_, &QLineEdit::returnPressed, this, [this] { sendTurn(); });
-        connect(stop, &QPushButton::clicked, this, [this] { stopTurn(); });
         auto* actions = new QHBoxLayout; chat->addLayout(actions);
-        mic_ = new QPushButton("语音对话"); mic_->setObjectName("voiceConversation"); actions->addWidget(mic_);
-        connect(mic_, &QPushButton::clicked, this, [this] {
-            if (voiceSession_) { stopTurn(); return; }
-            const auto blocked = asrBlockedReason();
-            if (!blocked.isEmpty()) {
-                openSettings(st::Dictation::speechDetectionAvailable() && !catalog_.bound("sensevoice") ? 1 : 2);
-                status_->setText(blocked);
-                return;
-            }
-            if (!approveTextProvider()) return;
-            stopTurn(); voiceSession_ = true; mic_->setText("结束语音");
-            voiceAsr_ = dictationModel(); usingSenseVoice_ = voiceAsr_ == senseId;
-            listenForTurn(serial_);
-        });
         auto* more = new QPushButton("更多…"); actions->addWidget(more); actions->addStretch();
-        auto* tools = new QMenu(more);
+        auto* tools = desktopStyle::actionMenu(more);
         tools->addAction("朗读上条", this, [this] { if (!busy_) speakLast(serial_); });
         tools->addAction("看屏幕 · 本机预览", this, [this] { previewScreen(); });
 #ifdef Q_OS_MACOS
@@ -224,7 +215,32 @@ public:
                 }
             } catch (const std::exception& e) { status_->setText(QString::fromUtf8(e.what())); }
         } else status_->setText("未绑定受支持的本地存储插件");
-        pet_.openChat = [this] { openChat(); };
+        interaction_ = std::make_unique<st::PetInteraction>(st::PetInteraction::Intents{
+            [this] { startCall(); }, [this] { cancelTurn(true); resumeVoiceWhenReady(serial_); },
+            [this](QString text) { return sendTurn({}, {}, {}, std::move(text)); },
+            [this](QRect anchor) { auto* menu = makeMenu(false); desktopStyle::popupMenu(*menu, anchor); },
+            [this](bool on) { setFlutter(on); },
+            [this](st::PetInteraction::Recovery recovery) {
+                if (recovery != st::PetInteraction::Recovery::replySource) return;
+                openSettings(1);
+                if (onlyLocal() && catalog_.bound("offline")) plugins_->openPlugin({"bestie.builtin-local-llama", "1.0.0"});
+                else plugins_->browse("回复");
+            },
+#ifdef Q_OS_MACOS
+            macPreviousApplication
+#else
+            {}
+#endif
+        });
+        pet_.touched = [this] { if (!busy_ && !playing_ && !voiceSession_) animate(st::AvatarAction::touch); };
+        pet_.anchorChanged = [this](QRect shape, qreal centerX, bool hit) {
+            interaction_->setAnchor(shape, centerX, hit);
+            pet_.setRoamPaused(interaction_->presenting());
+        };
+        pet_.hidden = [this] {
+            interaction_->closeSurfaces();
+            if (voiceSession_ || capabilityDecline_) stopTurn();
+        };
         pet_.openMenu = [this](const QPoint& at) { makeMenu(false)->popup(at); };
         pet_.moved = [this](const QPoint& point) { settings_.setValue("petPosition", point); };
         if (QSystemTrayIcon::isSystemTrayAvailable()) {
@@ -233,13 +249,15 @@ public:
             tray_->setContextMenu(makeMenu(true));
             connect(tray_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
                 if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
-                    if (!pet_.isVisible()) showPet(); else openChat();
+                    if (!pet_.isVisible() && catalog_.bound("avatar")) showPet();
+                    else if (catalog_.bound("interaction")) interaction_->showComposer();
+                    else openSettings(1);
                 }
             });
             tray_->show();
         }
         connect(&preferences_, &QDialog::finished, this, [this] {
-            if (!tray_ && !pet_.isVisible() && !isVisible()) openChat();
+            if (!tray_ && !pet_.isVisible() && !isVisible() && catalog_.bound("interaction")) interaction_->showComposer();
         });
         updateBindings();
     }
@@ -251,30 +269,44 @@ public:
 #ifdef BESTIE_DESKTOP_SURFACE_TEST
     void testPermissionOffer(st::SystemPermission permission) { offerPermissionSettings(permission); }
     void testScreenConsent(st::CodexBridge::ScreenResult reply) {
-        mode_->setCurrentIndex(0);
+        externalReply_ = true;
         approved_ = busy_ = true;
         requestScreen(serial_, *catalog_.bound("screen"), *catalog_.bound("codex"), std::move(reply));
     }
     void testCancel() { stopTurn(); }
-    void testManualLocalPreview() { mode_->setCurrentIndex(1); previewScreen(); }
+    void testManualLocalPreview() { externalReply_ = false; previewScreen(); }
     void testRefreshBindings() { updateBindings(); }
+    void testStartCall() { startCall(); }
+    bool testApproveCallReplySource() { return approveTextProvider(true); }
+    void testSetLocalFiles(const QString& exe, const QString& weights) { setLocalFiles(exe, weights); }
+    void testHover(QRect anchor, qreal centerX) { interaction_->setAnchor(anchor, centerX, true); }
+    void testVoiceChoices() {
+        const QSignalBlocker voice(profile_), listen(asrModel_);
+        profile_->clear(); profile_->addItems({"不朗读", "示例音色 A", "示例音色 B", "示例音色 C"});
+        profile_->setCurrentIndex(1); voiceState_->setText("使用本机 VoiceStudio 播放");
+        asrModel_->clear(); asrModel_->addItems({"自动选择", "SenseVoiceSmall", "Whisper Tiny"});
+        asrModel_->setEnabled(true); asrState_->setText("当前使用 SenseVoiceSmall");
+    }
+    void testCallState() { voiceSession_ = true; interaction_->setCall(Call::listening, false); }
+    void testReply() { interaction_->showReply(QString(140, QChar(0x597D)), "回复来源：测试"); }
+    void testLateReply() { interaction_->deliverReply("合成回复", "回复来源：测试"); }
     void testAppConsent(st::CodexBridge::AppResult reply, QString app = "Calculator") {
-        mode_->setCurrentIndex(0);
+        externalReply_ = true;
         approved_ = busy_ = true;
         requestAppLaunch(serial_, *catalog_.bound("computer"), *catalog_.bound("codex"), app, std::move(reply));
     }
     void testDiagnosticConsent(std::function<void(QString)> reply) {
-        mode_->setCurrentIndex(0);
+        externalReply_ = true;
         approved_ = busy_ = true;
         requestDiagnostic(serial_, *catalog_.bound("diagnostic"), *catalog_.bound("codex"), st::Diagnostic::disk, std::move(reply));
     }
     void testBrowserNavigation(const bp::Runtime::Ticket& capability, QUrl url, st::CodexBridge::AppResult reply) {
-        mode_->setCurrentIndex(0);
+        externalReply_ = true;
         approved_ = busy_ = true;
         requestBrowserNavigation(serial_, capability, *catalog_.bound("codex"), std::move(url), std::move(reply));
     }
     void testMarkdownConsent(const bp::Runtime::Ticket& capability, QString name, std::function<void(QString)> reply) {
-        mode_->setCurrentIndex(0);
+        externalReply_ = true;
         approved_ = busy_ = true;
         requestDesktopMarkdown(serial_, capability, *catalog_.bound("codex"), std::move(name), "# 合成标题\n合成故事。\n", std::move(reply));
     }
@@ -293,28 +325,99 @@ public:
     }
 private:
     void closeEvent(QCloseEvent* event) override {
-        if (voiceSession_ || busy_ || capabilityDecline_) stopTurn();
-        if (!tray_ && !pet_.isVisible() && !preferences_.isVisible()) openSettings(1);
+        if (!tray_ && !pet_.isVisible() && !preferences_.isVisible() && !catalog_.bound("interaction")) openSettings(1);
         QWidget::closeEvent(event);
     }
     static QIcon makeTrayIcon() {
-        QPixmap icon(36, 36); icon.fill(Qt::transparent);
+        QPixmap icon(36, 36); icon.setDevicePixelRatio(2); icon.fill(Qt::transparent);
         QPainter painter(&icon); painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(Qt::NoPen); painter.setBrush(QColor("#3f7368")); painter.drawRoundedRect(QRectF(3,5,30,26), 10,10);
-        painter.setBrush(QColor("#e4f4e8")); painter.drawEllipse(QRectF(12,15,4,4)); painter.drawEllipse(QRectF(21,15,4,4));
-        return QIcon(icon);
+#ifdef Q_OS_MACOS
+        const QColor ink(Qt::black);
+#else
+        const QColor ink = QGuiApplication::palette().color(QPalette::WindowText);
+#endif
+        painter.setPen(QPen(ink, 1.35, Qt::SolidLine, Qt::RoundCap)); painter.setBrush(Qt::NoBrush);
+        painter.drawEllipse(QRectF(2.5, 2.5, 13, 13));
+        painter.drawLine(QPointF(7, 7.5), QPointF(7, 8.2)); painter.drawLine(QPointF(11, 7.5), QPointF(11, 8.2));
+        QPainterPath seam; seam.moveTo(3, 10.1); seam.quadTo(9, 8.8, 15, 10.1); painter.drawPath(seam);
+        QIcon result(icon);
+#ifdef Q_OS_MACOS
+        result.setIsMask(true);
+#endif
+        return result;
     }
-    void openChat() { showNormal(); raise(); activateWindow(); input_->setFocus(); }
+    void openHistory() { showNormal(); raise(); activateWindow(); transcript_->setFocus(); }
     void openSettings(int tab) {
         if (tab == 1) plugins_->reload();
         if (tab == 2) refreshDictation();
-        tabs_->setCurrentIndex(tab);
+        desktopStyle::apply(preferences_);
+        settingsNav_->setCurrentRow(tab);
         preferences_.showNormal(); preferences_.raise(); preferences_.activateWindow();
     }
+    void syncFlutter() {
+        const bool supported = catalog_.bound("avatar").has_value() && catalog_.bound("motion").has_value();
+        interaction_->setFlutter(supported, supported && pet_.earsOpen());
+    }
+    void setFlutter(bool on) {
+        if (const auto ticket = catalog_.bound("motion")) runtime_.publish(*ticket, [this, on] {
+            if (on && pet_.roaming()) pet_.setRoaming(false);
+            pet_.setEarsOpen(on);
+        });
+        syncFlutter();
+    }
     QMenu* makeMenu(bool persistent) {
-        auto* menu = new QMenu(this);
+        auto* menu = persistent ? new QMenu(this) : desktopStyle::actionMenu(this);
+        menu->setObjectName("bestieActionMenu");
         if (!persistent) menu->setAttribute(Qt::WA_DeleteOnClose);
-        menu->addAction("对话…", this, [this] { openChat(); });
+        auto* call = menu->addAction("通话", this, [this] { startCall(); });
+        auto* type = menu->addAction("打字", this, [this] { interaction_->showComposer(); });
+        auto* mute = menu->addAction("静音", this, [this] { toggleCallMute(); });
+        auto* interrupt = menu->addAction("打断并继续听", this, [this] { interruptCall(); });
+        auto* hangUp = menu->addAction("挂断", this, [this] { stopTurn(); });
+        auto* stop = menu->addAction("停止回复", this, [this] { cancelTurn(true); interaction_->showFeedback("已停止"); });
+        auto* recent = menu->addAction("最近回复", this, [this] { interaction_->showReply(last_, lastSource_); });
+        auto* history = menu->addAction("对话历史…", this, [this] { openHistory(); });
+        const auto conversationState = [this, call, type, mute, interrupt, hangUp, stop, recent, history] {
+            const bool available = catalog_.bound("interaction").has_value();
+            call->setVisible(available && !voiceSession_); type->setVisible(available);
+            mute->setVisible(available && voiceSession_); mute->setText(voiceMuted_ ? "取消静音" : "静音");
+            interrupt->setVisible(available && voiceSession_ && !voiceMuted_ && (busy_ || voice_.hasPendingAudio()));
+            hangUp->setVisible(available && voiceSession_);
+            recent->setVisible(available && !last_.isEmpty()); history->setVisible(available);
+            stop->setVisible(available && !voiceSession_ && (busy_ || playing_));
+        };
+        conversationState();
+        connect(menu, &QMenu::aboutToShow, this, conversationState);
+        menu->addSeparator();
+        auto* ears = menu->addAction("扇动耳片");
+        ears->setCheckable(true);
+        connect(ears, &QAction::triggered, this, &Desktop::setFlutter);
+        auto* roaming = menu->addAction("屏幕漫游");
+        roaming->setCheckable(true);
+        connect(roaming, &QAction::triggered, this, [this](bool on) {
+            if (const auto ticket = catalog_.bound("motion")) runtime_.publish(*ticket, [this, on] {
+                if (on) pet_.setEarsOpen(false);
+                pet_.setRoaming(on);
+            });
+            syncFlutter();
+        });
+        auto* resetView = menu->addAction("回到正面", &pet_, &PetWindow::resetView);
+        auto* recoverMotion = menu->addAction("管理角色动作…", this, [this] {
+            openSettings(1);
+            plugins_->openPlugin({"bestie.builtin-avatar-motion", "1.0.0"});
+        });
+        const auto roleState = [this, ears, roaming, resetView, recoverMotion] {
+            const bool visible = pet_.isVisible() && catalog_.bound("avatar").has_value();
+            const bool animated = visible && catalog_.bound("motion").has_value();
+            ears->setVisible(animated);
+            ears->setChecked(pet_.earsOpen());
+            roaming->setVisible(animated);
+            roaming->setChecked(pet_.roaming());
+            resetView->setVisible(visible);
+            recoverMotion->setVisible(visible && !animated);
+        };
+        roleState();
+        connect(menu, &QMenu::aboutToShow, this, roleState);
         menu->addSeparator();
         menu->addAction("设置…", this, [this] { openSettings(0); });
         menu->addAction("插件…", this, [this] { openSettings(1); });
@@ -323,12 +426,13 @@ private:
             if (pet_.isVisible() && tray_) { pet_.hide(); settings_.setValue("petHidden", true); }
             else showPet();
         });
-        connect(menu, &QMenu::aboutToShow, this, [this, visibility] {
+        const auto visibilityState = [this, visibility] {
             const bool available = catalog_.bound("avatar").has_value();
             visibility->setText(!available ? "管理外观插件…" : pet_.isVisible() ? "隐藏角色" : "显示角色");
             visibility->setEnabled(!available || !pet_.isVisible() || tray_);
-        });
-        menu->addSeparator();
+        };
+        visibilityState();
+        connect(menu, &QMenu::aboutToShow, this, visibilityState);
         menu->addAction("退出 Bestie", qApp, &QCoreApplication::quit);
         return menu;
     }
@@ -348,7 +452,22 @@ private:
     }
     void updateBindings() {
         const bool avatar = catalog_.bound("avatar").has_value();
+        const bool ui = catalog_.bound("interaction").has_value();
+        if (externalReply_ && !catalog_.bound("codex")) setReplySource(false);
+        updateReplySettings();
+        interaction_->setEnabled(ui);
+        armCleanup("interaction", [this] {
+            interaction_->setEnabled(false);
+            if (voiceSession_ || busy_ || capabilityDecline_) cancelTurn(false, false);
+            hide();
+        });
         pet_.setAvailable(avatar, catalog_.bound("motion").has_value());
+        syncFlutter();
+        armCleanup("motion", [this] {
+            pet_.stopMotion();
+            interaction_->setFlutter(false, false);
+            for (auto* popup : findChildren<QMenu*>("bestieActionMenu")) if (popup->isVisible()) popup->hide();
+        });
         if (!avatar) pet_.hide();
         else if (started_ && !pet_.isVisible() && !settings_.value("petHidden").toBool()) showPet(false);
         const bool voice = catalog_.bound("voice").has_value();
@@ -356,12 +475,14 @@ private:
         armCleanup("codex", [this] { codex_.stop(); shell_.stop(); cancelUi("codex"); approved_ = false; });
         armCleanup("voice", [this] {
             voice_.stop(); playing_ = false;
-            if (!usingSenseVoice_) endVoiceSession();
-            else resumeVoiceWhenReady(serial_);
-            if (!busy_ && !voiceSession_) { pet_.setAction(st::AvatarAction::neutral); status_->setText("VoiceStudio 插件已停用"); }
+            if (voiceSession_) cancelTurn(false, false);
+            if (!busy_ && !voiceSession_) {
+                // Cleanup runs while the registry is retiring a binding. Do not reacquire it.
+                pet_.setAction(st::AvatarAction::neutral); status_->setText("VoiceStudio 插件已停用");
+            }
         });
         armCleanup("sensevoice", [this] {
-            if (usingSenseVoice_) endVoiceSession();
+            if (usingSenseVoice_ && voiceSession_) cancelTurn(false, false);
             else senseVoice_.stop();
         });
         armCleanup("offline", [this] { localModel_.shutdown(); cancelUi("offline"); });
@@ -456,7 +577,7 @@ private:
         capabilityDecline_ = [reply] { reply(false, "终端能力已撤销"); };
         const auto op = ++capabilityOperation_;
         status_->setText("正在临时工作区运行 Bash…");
-        shell_.run(cli_->text().trimmed(), command, [this, active, op, reply](bool success, QString text) {
+        shell_.run(cliExecutable_, command, [this, active, op, reply](bool success, QString text) {
             if (capabilityOperation_ != op || !active()) return;
             dismissCapability();
             status_->setText(success ? "终端命令已完成" : "终端命令未成功");
@@ -550,15 +671,76 @@ private:
         });
         confirm->open(); confirm->raise(); confirm->activateWindow();
     }
-    bool onlyLocal() const { return mode_->currentIndex() == 1; }
+    bool onlyLocal() const { return !externalReply_; }
+    void updateReplySettings() {
+        generalState_->setText(externalReply_ ? "正在使用外部回复插件，提供商可能在远端。"
+                              : localReady() ? "使用本机模型，回复在设备上完成。" : "尚未配置回复模型。可从插件详情打开配置。");
+        if (auto* b = preferences_.findChild<QPushButton*>("useLocalReply")) b->setVisible(externalReply_);
+    }
+    void setReplySource(bool external) {
+        if (external && !catalog_.bound("codex")) return;
+        stopTurn(); approved_ = false;
+        externalReply_ = external;
+        settings_.setValue("replySource", external ? "codex" : "local");
+        updateReplySettings();
+    }
+    void configureReplyPlugin(const bp::Package& package) {
+        if (package.id == "bestie.builtin-local-llama" && catalog_.bound("offline")) {
+            QMenu choices;
+            auto* pick = choices.addAction("选取本机模型文件…");
+#ifdef Q_OS_MACOS
+            auto* reuse = choices.addAction("使用已有阿角语音模型…");
+#endif
+            const auto chosen = choices.exec(QCursor::pos());
+#ifdef Q_OS_MACOS
+            if (chosen == reuse) {
+                const auto bundle = QFileDialog::getExistingDirectory(&preferences_, "选择已有的阿角语音应用", "/Applications",
+                    QFileDialog::ShowDirsOnly | QFileDialog::DontUseNativeDialog);
+                if (!bundle.isEmpty()) setLocalFiles(bundle + "/Contents/Helpers/llama-server", bundle + "/Contents/Resources/runtime/Qwen3-0.6B-Q8_0.gguf");
+                return;
+            }
+#endif
+            if (chosen != pick) return;
+            const auto executable = QFileDialog::getOpenFileName(&preferences_, "选择本机推理程序（llama-server）", localExe());
+            if (executable.isEmpty()) return;
+            const auto weights = QFileDialog::getOpenFileName(&preferences_, "选择模型文件", localWeights(), "GGUF (*.gguf)");
+            if (!weights.isEmpty()) setLocalFiles(executable, weights);
+            return;
+        }
+        if (package.id != "bestie.builtin-codex-bridge" || !catalog_.bound("codex")) return;
+        QDialog dialog(&preferences_);
+        dialog.setWindowTitle("Codex 连接器"); dialog.setMinimumWidth(440);
+        auto* layout = new QVBoxLayout(&dialog);
+        layout->addWidget(desktopStyle::label("选择本机 CLI。把它设为回复来源后，首次发送内容前仍会询问数据去向。", "muted"));
+        auto* row = new QHBoxLayout;
+        auto* cli = new QLineEdit(cliExecutable_); cli->setAccessibleName("Codex CLI 路径");
+        auto* choose = new QPushButton("浏览…"); row->addWidget(cli, 1); row->addWidget(choose); layout->addLayout(row);
+        connect(choose, &QPushButton::clicked, &dialog, [&] {
+            const auto path = QFileDialog::getOpenFileName(&dialog, "选择可信的 Codex CLI", cli->text());
+            if (!path.isEmpty()) cli->setText(path);
+        });
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        auto* use = buttons->addButton("设为回复来源", QDialogButtonBox::AcceptRole);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(use, &QPushButton::clicked, &dialog, [&] {
+            const QFileInfo executable(cli->text().trimmed());
+            if (!executable.isFile() || !executable.isExecutable()) { QMessageBox::warning(&dialog, "无法使用该文件", "请选择可执行的 Codex CLI。"); return; }
+            dialog.accept();
+        });
+        layout->addWidget(buttons);
+        if (dialog.exec() == QDialog::Accepted && catalog_.bound("codex")) {
+            cliExecutable_ = cli->text().trimmed(); settings_.setValue("codexExecutable", cliExecutable_);
+            setReplySource(true);
+        }
+    }
     QString localExe() const { return settings_.value("localExecutable", QStandardPaths::findExecutable("llama-server")).toString(); }
     QString localWeights() const { return settings_.value("localWeights").toString(); }
     void setLocalFiles(const QString& exe, const QString& weights) {
         if (!QFileInfo(exe).isFile() || !QFileInfo(exe).isExecutable() || !QFileInfo(weights).isFile()) {
-            generalState_->setText("所选位置没有找到 llama-server 和 GGUF；如复用阿角，请选择完整的 .app"); return;
+            QMessageBox::warning(&preferences_, "无法使用本机模型", "找不到可执行的 llama-server 或 GGUF 模型文件。"); return;
         }
         stopTurn(); localModel_.shutdown(); settings_.setValue("localExecutable", exe); settings_.setValue("localWeights", weights);
-        generalState_->setText("已配置本地模型；下次发送时加载");
+        setReplySource(false);
     }
     QString profileId() const { return profile_->currentData().toString(); }
     void refreshVoices() {
@@ -611,9 +793,8 @@ private:
     }
     void updateAsrStatus() {
         const auto active = dictationModel();
-        QString text = active.isEmpty() ? QString("当前没有可用的听写插件。") : "听写选择：" + dictationLabel(active);
+        QString text = active.isEmpty() ? QString("当前没有可用的听写插件。") : "当前使用 " + (active == senseId ? QString("SenseVoiceSmall") : dictationLabel(active));
         const auto blocked = asrBlockedReason();
-        mic_->setToolTip(blocked);
         if (!blocked.isEmpty()) text = blocked;
         else if (catalog_.bound("sensevoice") && !senseReady()) {
             text += senseVoice_.workerAvailable() ? "。SenseVoiceSmall 模型尚未安装。见项目的本机听写安装说明。" : "。此构建未包含 SenseVoice 解码器。";
@@ -624,12 +805,12 @@ private:
         const QSignalBlocker blocker(asrModel_);
         const auto saved = settings_.value("dictationModel").toString();
         while (asrModel_->count() > 1) asrModel_->removeItem(1);
-        if (senseReady()) asrModel_->addItem(dictationLabel(senseId), senseId);
+        if (senseReady()) asrModel_->addItem("SenseVoiceSmall", senseId);
         if (catalog_.bound("voice")) {
             for (const auto& entry : asrModels_) {
                 const auto model = entry.toObject();
                 const auto id = model.value("id").toString();
-                if (model.value("installed").toBool()) asrModel_->addItem("VoiceStudio · " + dictationLabel(id), id);
+                if (model.value("installed").toBool()) asrModel_->addItem(dictationLabel(id), id);
             }
         }
         asrModel_->setCurrentIndex(qMax(0, asrModel_->findData(saved)));
@@ -662,41 +843,97 @@ private:
         if (usingSenseVoice_) senseVoice_.stop();
         usingSenseVoice_ = false;
         voiceAsr_.clear();
-        mic_->setText("语音对话");
+        voiceMuted_ = false; ++listenEpoch_;
+        interaction_->setCall(Call::disconnected, false);
     }
     bool localReady() const {
         return catalog_.bound("offline") && QFileInfo(localExe()).isExecutable() && QFileInfo(localWeights()).isFile();
     }
-    bool approveTextProvider() {
+    bool approveTextProvider(bool callStart = false) {
+        using Recovery = st::PetInteraction::Recovery;
+        const auto report = [this, callStart](const QString& message, Recovery recovery = Recovery::none) {
+            status_->setText(message);
+            if (callStart) interaction_->showCallError(message, recovery);
+            else interaction_->showFeedback(message, recovery);
+            return false;
+        };
         if (onlyLocal()) {
             if (localReady()) return true;
-            status_->setText("请先在设置中配置 llama-server 和 GGUF"); return false;
+            return report(catalog_.bound("offline") ? "还没配置本机回复模型。" : "本机回复插件未启用。", Recovery::replySource);
         }
         if (!catalog_.bound("codex")) {
             if (localFallback_->isChecked() && localReady()) return true;
-            status_->setText("Codex 未启用，请检查插件设置，或显式切换到仅本机模式"); return false;
+            return report("当前回复插件未启用。", Recovery::replySource);
         }
         if (!approved_) {
             QString notice = "本轮文字（包括语音转成的文字）和你勾选的本地历史会交给 CLI 配置的提供商，可能是远程服务。麦克风原始音频仅由选中的本机听写插件处理，不交给 Codex。";
             if (st::codexShellAvailable() && catalog_.bound("shell")) notice += "\n已启用沙箱 Bash：命令在本轮临时工作区运行，不能联网或访问真实桌面，输出交给 Codex。";
             if (catalog_.bound("computer")) notice += "\nCodex 可按你的明确要求打开应用或网址；这不授权它读取网页或操作账户。";
             if (automaticScreenAllowed()) notice += "\n已启用自动看屏：你明确要求时，当前窗口的一张画面也会交给该提供商，不再逐次确认。";
-            if (QMessageBox::question(this, "连接 Codex", notice + "\n继续？") != QMessageBox::Yes) return false;
-            approved_ = true; settings_.setValue("codexExecutable", cli_->text().trimmed());
+            if (QMessageBox::question(this, "连接 Codex", notice + "\n继续？") != QMessageBox::Yes)
+                return report("已取消连接回复服务。");
+            approved_ = true; settings_.setValue("codexExecutable", cliExecutable_);
         }
         return true;
     }
+    void startCall() {
+        if (voiceSession_ || !catalog_.bound("interaction")) return;
+        const auto blocked = asrBlockedReason();
+        if (!blocked.isEmpty()) {
+            status_->setText(blocked); asrState_->setText(blocked);
+            openSettings(st::Dictation::speechDetectionAvailable() && !catalog_.bound("sensevoice") ? 1 : 2);
+            return;
+        }
+        if (!catalog_.bound("voice") || profileId().isEmpty()) {
+            const QString message = "通话需要 VoiceStudio 和已选音色；也可以先打字。";
+            status_->setText(message);
+            openSettings(2); voiceState_->setText(message);
+            return;
+        }
+        const auto ticket = catalog_.bound("interaction");
+        const bool hadVisiblePet = pet_.isVisible();
+        const auto before = serial_;
+        if (!approveTextProvider(true) || before != serial_ || (hadVisiblePet && !pet_.isVisible()) || !ticket || !runtime_.publish(*ticket, [] {})) return;
+        cancelTurn(false);
+        voiceSession_ = true;
+        voiceAsr_ = dictationModel(); usingSenseVoice_ = voiceAsr_ == senseId;
+        interaction_->setCall(Call::connecting, false);
+        listenForTurn(serial_);
+    }
+    void pauseCapture() {
+        ++listenEpoch_; recording_ = false; dictation_.stop();
+        if (usingSenseVoice_) senseVoice_.stop();
+    }
+    void toggleCallMute() {
+        if (!voiceSession_) return;
+        voiceMuted_ = !voiceMuted_;
+        if (voiceMuted_) pauseCapture();
+        interaction_->setCall(playing_ ? Call::speaking : busy_ || voice_.hasPendingAudio() ? Call::replying : Call::connecting, voiceMuted_);
+        resumeVoiceWhenReady(serial_);
+    }
+    void interruptCall() {
+        if (!voiceSession_ || voiceMuted_) return;
+        cancelTurn(true);
+        resumeVoiceWhenReady(serial_);
+    }
     void resumeVoiceWhenReady(quint64 id, int delay = 0) {
-        if (!voiceSession_ || id != serial_ || busy_ || voice_.hasPendingAudio() || recording_) return;
+        if (!voiceSession_ || voiceMuted_ || id != serial_ || busy_ || voice_.hasPendingAudio() || recording_) return;
         QTimer::singleShot(delay, this, [this, id] {
-            if (id == serial_ && voiceSession_ && !busy_ && !voice_.hasPendingAudio() && !recording_) listenForTurn(id);
+            if (id == serial_ && voiceSession_ && !voiceMuted_ && !busy_ && !voice_.hasPendingAudio() && !recording_) listenForTurn(id);
         });
     }
     void listenForTurn(quint64 id) {
-        if (id != serial_ || !voiceSession_ || recording_) return;
+        if (id != serial_ || !voiceSession_ || voiceMuted_ || recording_) return;
         const auto ticket = catalog_.bound(usingSenseVoice_ ? "sensevoice" : "voice");
-        if (!ticket || voiceAsr_.isEmpty()) { endVoiceSession(); return; }
+        if (!ticket || voiceAsr_.isEmpty()) {
+            endVoiceSession();
+            const QString message = "没有可用的本机听写模型，请检查语音设置。";
+            status_->setText(message); interaction_->showCallError(message);
+            return;
+        }
         recording_ = true;
+        const auto epoch = ++listenEpoch_;
+        interaction_->setCall(Call::connecting, false);
         status_->setText("正在准备麦克风…");
         const auto model = voiceAsr_;
         st::Dictation::LocalDecode local;
@@ -704,53 +941,67 @@ private:
             if (!runtime_.publish(ticket, [] {})) return;
             senseVoice_.decode(std::move(audio), std::move(done));
         };
-        dictation_.listen([this, id, ticket = *ticket](QString text, QString error, bool recoverable) {
-            if (id != serial_ || !voiceSession_ || !runtime_.publish(ticket, [] {})) return;
+        dictation_.listen([this, id, epoch, ticket = *ticket](QString text, QString error, bool recoverable) {
+            if (id != serial_ || epoch != listenEpoch_ || !voiceSession_ || voiceMuted_ || !runtime_.publish(ticket, [] {})) return;
             recording_ = false;
             if (!error.isEmpty()) {
                 if (recoverable && retryVoice_++ < 2) {
                     status_->setText(error + " · 正在恢复监听");
                     resumeVoiceWhenReady(id, retryVoice_ == 1 ? 200 : 500);
-                } else { endVoiceSession(); status_->setText(error); }
+                } else {
+                    endVoiceSession(); status_->setText(error);
+                    interaction_->showCallError(error);
+                }
                 return;
             }
             retryVoice_ = 0;
-            sendTurn({}, {}, std::move(text));
+            if (text.trimmed().isEmpty()) resumeVoiceWhenReady(id);
+            else sendTurn({}, {}, std::move(text));
         }, [this, id] {
             if (id == serial_) offerPermissionSettings(st::SystemPermission::microphone);
-        }, [this, id, label = dictationLabel(model)](st::Dictation::Phase phase) {
-            if (id != serial_ || !voiceSession_) return;
+        }, [this, id, epoch, label = dictationLabel(model)](st::Dictation::Phase phase) {
+            if (id != serial_ || epoch != listenEpoch_ || !voiceSession_ || voiceMuted_) return;
             using enum st::Dictation::Phase;
+            interaction_->setCall(phase == listening ? Call::listening : phase == speech ? Call::hearing : Call::transcribing, false);
             if (phase == listening) status_->setText("正在听 · " + label + " · 说完自动发送");
             else if (phase == speech) status_->setText("正在听你说话…");
             else status_->setText("正在识别 · " + label + "…");
         }, model, std::move(local));
     }
-    void stopTurn() {
-        ++serial_; busy_ = false; playing_ = false; turnSlot_ = {}; codex_.stop(); shell_.stop(); dismissCapability(); localModel_.stop(); voice_.stop(); endVoiceSession();
-        animate(st::AvatarAction::neutral);
+    void cancelTurn(bool keepCall, bool resetPose = true) {
+        ++serial_; busy_ = false; playing_ = false; turnSlot_ = {}; codex_.stop(); shell_.stop(); dismissCapability(); localModel_.stop(); voice_.stop();
+        if (keepCall && voiceSession_) pauseCapture(); else endVoiceSession();
+        if (resetPose) animate(st::AvatarAction::neutral);
         status_->setText("已停止");
     }
-    void sendTurn(QByteArray approvedImage = {}, QString visualQuestion = {}, QString spoken = {}) {
+    void stopTurn() { cancelTurn(false); }
+    bool sendTurn(QByteArray approvedImage = {}, QString visualQuestion = {}, QString spoken = {}, QString typed = {}) {
         const bool visual = !approvedImage.isEmpty();
         const bool fromVoice = !spoken.isEmpty();
-        const auto text = visual ? visualQuestion.trimmed() : fromVoice ? spoken.trimmed() : input_->text().trimmed();
-        if (text.isEmpty()) return;
-        if (!visual && !fromVoice && text == "/挥手" && catalog_.bound("motion")) {
-            if (const auto action = st::parseAvatarAction({{"action", "wave"}})) animate(*action);
-            input_->clear(); status_->setText("动作来源：本机角色动作插件"); return;
+        const auto text = visual ? visualQuestion.trimmed() : fromVoice ? spoken.trimmed() : typed.trimmed();
+        if (text.isEmpty()) return false;
+        if (!visual && !fromVoice && !catalog_.bound("interaction")) return false;
+        if (!visual && !fromVoice && (text == "/打招呼" || text == "/挥手") && catalog_.bound("motion")) {
+            if (const auto action = st::parseAvatarAction({{"action", "greet"}})) animate(*action);
+            status_->setText("动作来源：本机角色动作插件"); interaction_->showFeedback(status_->text()); return true;
         }
-        if (visual && onlyLocal()) { status_->setText("仅本机模式不会发送截图"); return; }
+        if (visual && onlyLocal()) { status_->setText("仅本机模式不会发送截图"); return false; }
         const auto codex = catalog_.bound("codex");
         const auto offline = catalog_.bound("offline");
         const bool canUseLocal = localReady();
-        if (visual && !codex) { status_->setText("未绑定 Codex"); return; }
-        if (!visual && !approveTextProvider()) { if (fromVoice) endVoiceSession(); return; }
-        if (!fromVoice) stopTurn();
+        if (visual && !codex) { status_->setText("未绑定 Codex"); return false; }
+        const auto beforeApproval = serial_;
+        const auto uiTicket = !visual && !fromVoice ? catalog_.bound("interaction") : std::nullopt;
+        if (!visual && (!approveTextProvider() || beforeApproval != serial_ ||
+                        (!fromVoice && (!uiTicket || !runtime_.publish(*uiTicket, [] {}))))) {
+            if (fromVoice && serial_ == beforeApproval) endVoiceSession();
+            return false;
+        }
+        if (!fromVoice) cancelTurn(true);
         else { ++serial_; voice_.stop(); playing_ = false; }
         const auto id = serial_;
         busy_ = true;
-        if (!visual && !fromVoice) input_->clear();
+        if (voiceSession_) interaction_->setCall(Call::replying, voiceMuted_);
         transcript_->appendPlainText((visual ? QString("你（一次性屏幕观察）：") : QString("你：")) + text);
         animate(st::AvatarAction::think);
         QJsonArray memory;
@@ -771,7 +1022,7 @@ private:
             source_->setText("回复来源：" + source);
             speech->append(delta, submit);
         };
-        auto finish = [this, id, text, visual, capabilityRequested, speech, submit](QString answer, QString error, QString source) {
+        auto finish = [this, id, text, visual, fromVoice, capabilityRequested, speech, submit](QString answer, QString error, QString source) {
             if (id != serial_) return;
             busy_ = false; turnSlot_ = {}; shell_.stop(); dismissCapability();
             const auto resume = qScopeGuard([this, id] { resumeVoiceWhenReady(id); });
@@ -784,13 +1035,15 @@ private:
                     source_->setText("回复来源：" + source + "（中断）");
                     status_->setText(source + " 回复中断，未从头重播 · " + error);
                 } else status_->setText(error);
+                if (!fromVoice) interaction_->showFeedback(status_->text());
                 return;
             }
             speech->finish(submit); voice_.end();
             if (const auto cue = st::takeAvatarCue(answer); cue && !playing_) animate(*cue);
-            if (answer.isEmpty()) { status_->setText("没有收到可显示的正文"); return; }
+            if (answer.isEmpty()) { status_->setText("没有收到可显示的正文"); if (!fromVoice) interaction_->showFeedback(status_->text()); return; }
             last_ = answer; transcript_->appendPlainText("Bestie：" + answer);
-            source_->setText("回复来源：" + source);
+            lastSource_ = "回复来源：" + source; source_->setText(lastSource_);
+            if (!fromVoice) interaction_->deliverReply(answer, source_->text());
             if (!speech->committed() && profileId().isEmpty()) status_->setText("回复完成");
             if (!visual && !*capabilityRequested) {
                 if (const auto store = catalog_.bound("store")) {
@@ -808,8 +1061,8 @@ private:
                     if (id == serial_ && runtime_.publish(t, [] {})) finish(body, error, source);
                 }, [t = *offline, source, feed](const QString& delta) { feed(t, delta, source); }, fromVoice);
         };
-        if (onlyLocal()) { useLocal("仅本机"); return; }
-        if (!codex) { useLocal("本地备用"); return; } // Provider approval already checked opt-in and availability.
+        if (onlyLocal()) { useLocal("仅本机"); return true; }
+        if (!codex) { useLocal("本地备用"); return true; } // Provider approval already checked opt-in and availability.
         turnSlot_ = "codex";
         const QString codexSource = "Codex · CLI 配置提供商";
         status_->setText("等待 " + codexSource + "…");
@@ -856,7 +1109,7 @@ private:
                 requestShell(id, t, c, std::move(command), std::move(reply));
             };
         }
-        codex_.start(cli_->text().trimmed(), base_ + "/codex-scratch", text, history_->isChecked() ? memory : QJsonArray{},
+        codex_.start(cliExecutable_, base_ + "/codex-scratch", text, history_->isChecked() ? memory : QJsonArray{},
             [this, id, t = *codex, visual, canUseLocal, useLocal, finish, speech, codexSource, capabilityRequested](QString answer, QString error) {
                 if (id != serial_ || !runtime_.publish(t, [] {})) return;
                 if (!error.isEmpty() && speech->mayFallback(canUseLocal && localFallback_->isChecked(), visual || *capabilityRequested)) {
@@ -866,11 +1119,14 @@ private:
                 finish(answer, error, codexSource);
             }, std::move(approvedImage), [t = *codex, codexSource, feed](const QString& delta) { feed(t, delta, codexSource); },
             std::move(observe), fromVoice, std::move(openApp), std::move(diagnose), std::move(openUrl), std::move(createMarkdown), std::move(runShell));
+        return true;
     }
     st::VoiceStudio::Status voiceStatus(quint64 id, bp::Runtime::Ticket ticket) {
         return [this, id, t = std::move(ticket)](QString status, bool audible) {
             if (id != serial_ || !runtime_.publish(t, [] {})) return;
             playing_ = audible;
+            if (voiceSession_)
+                interaction_->setCall(audible ? Call::speaking : busy_ || voice_.hasPendingAudio() ? Call::replying : Call::connecting, voiceMuted_);
             status_->setText(status); voiceState_->setText(status);
             animate(audible ? st::AvatarAction::speaking : busy_ ? st::AvatarAction::think : st::AvatarAction::neutral);
             if (!audible && !voice_.hasPendingAudio()) resumeVoiceWhenReady(id, 80);
@@ -902,7 +1158,7 @@ private:
     void offerPermissionSettings(st::SystemPermission permission) {
         using enum st::SystemPermission;
         const QString feature = permission == microphone ? "麦克风" : "屏幕录制";
-        const QString retry = permission == microphone ? "授权后再点一次「语音对话」。仍可用文字对话。"
+        const QString retry = permission == microphone ? "授权后再点一次「通话」。仍可用文字对话。"
             : "看屏时请在 macOS 选择具体窗口或显示器。只有你确认发送，截图才会交给模型。";
         QMessageBox box(QMessageBox::Information, feature + "权限",
                         "权限入口：" + permissionPath(permission) + "。\n" + retry,
@@ -1134,29 +1390,31 @@ private:
     st::VoiceStudio voice_;
     st::Dictation dictation_;
     st::SenseVoice senseVoice_;
-    QPushButton* mic_{};
+    std::unique_ptr<st::PetInteraction> interaction_;
     PetWindow pet_;
     QDialog preferences_;
-    QTabWidget* tabs_{};
+    QStackedWidget* tabs_{};
+    QListWidget* settingsNav_{};
     PluginPage* plugins_{};
     QSystemTrayIcon* tray_{};
     std::set<std::string> armed_;
-    QLineEdit *cli_{}, *input_{};
+    QString cliExecutable_;
+    bool externalReply_{};
     QPointer<QDialog> capabilityDialog_;
     std::function<void()> capabilityDecline_;
     st::CancelScreenSelection cancelScreenSelection_;
     std::string_view pendingCapability_;
     quint64 capabilityOperation_{};
-    QComboBox *profile_{}, *mode_{}, *asrModel_{};
+    QComboBox *profile_{}, *asrModel_{};
     QJsonArray asrModels_;
     QCheckBox *history_{}, *automaticScreen_{}, *localFallback_{};
     QPlainTextEdit* transcript_{};
     QLabel *status_{}, *source_{}, *voiceState_{}, *generalState_{}, *asrState_{};
-    QString last_, voiceAsr_;
+    QString last_, lastSource_, voiceAsr_;
     bool usingSenseVoice_{};
-    quint64 serial_{};
+    quint64 serial_{}, listenEpoch_{};
     std::string_view turnSlot_;
-    bool approved_{}, busy_{}, recording_{}, started_{}, playing_{}, voiceSession_{};
+    bool approved_{}, busy_{}, recording_{}, started_{}, playing_{}, voiceSession_{}, voiceMuted_{};
     int retryVoice_{};
 };
 }
@@ -1164,6 +1422,16 @@ private:
 #ifdef BESTIE_DESKTOP_SURFACE_TEST
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    if (app.arguments().contains("--dark-preview")) {
+        auto palette = app.palette();
+        palette.setColor(QPalette::Window, QColor("#1d1d1d"));
+        palette.setColor(QPalette::WindowText, QColor("#eeeeee"));
+        palette.setColor(QPalette::Text, QColor("#eeeeee"));
+        palette.setColor(QPalette::Base, QColor("#242424"));
+        palette.setColor(QPalette::Button, QColor("#303030"));
+        palette.setColor(QPalette::ButtonText, QColor("#eeeeee"));
+        app.setPalette(palette);
+    }
     QTemporaryDir dir;
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
@@ -1182,10 +1450,143 @@ int main(int argc, char** argv) {
             for (auto* widget : app.topLevelWidgets()) if (widget->isVisible() && widget->objectName() == name) return widget;
             return nullptr;
         };
+        // Inspect the actual native window after Qt orders it onscreen.
+        const auto checkSpaces = [&](QWidget* window) {
+#ifdef Q_OS_MACOS
+            if (QGuiApplication::platformName() == QStringLiteral("cocoa"))
+                check(window && macWindowUsesAllSpaces(*window), "native pet surface was not registered in all Spaces");
+#else
+            (void)window;
+#endif
+        };
         auto* pet = visible("desktopPet");
         check(pet && !visible("settingsWindow") && !visible("chatWindow"), "startup should show only the pet");
         check(pet->testAttribute(Qt::WA_TranslucentBackground) && pet->windowFlags().testFlag(Qt::FramelessWindowHint), "pet is not transparent/frameless");
-        const QPointF local(80, 85);
+        checkSpaces(pet);
+        const QPointF local = pet->rect().center();
+        const auto sendDrag = [&](QPoint delta, Qt::KeyboardModifiers modifiers) {
+            const auto at = pet->mapToGlobal(local.toPoint());
+            QMouseEvent down(QEvent::MouseButtonPress, local, at, Qt::LeftButton, Qt::LeftButton, modifiers);
+            QMouseEvent drag(QEvent::MouseMove, local + delta, at + delta, Qt::NoButton, Qt::LeftButton, modifiers);
+            QMouseEvent up(QEvent::MouseButtonRelease, local + delta, at + delta, Qt::LeftButton, Qt::NoButton, modifiers);
+            QApplication::sendEvent(pet, &down); QApplication::sendEvent(pet, &drag); QApplication::sendEvent(pet, &up);
+        };
+        auto* actor = static_cast<PetWindow*>(pet);
+        const QPointF empty(3, 3);
+        const auto outside = pet->mapToGlobal(empty.toPoint());
+        QMouseEvent emptyDown(QEvent::MouseButtonPress, empty, outside, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent emptyUp(QEvent::MouseButtonRelease, empty, outside, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(pet, &emptyDown); QApplication::sendEvent(pet, &emptyUp);
+        check(!visible("chatWindow"), "transparent window corner accepted a click");
+        if (const auto capture = app.arguments().indexOf("--capture-quick"); capture >= 0) {
+            QWidget backdrop;
+            backdrop.setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
+            const bool dark = app.arguments().contains("--dark-preview");
+            backdrop.setStyleSheet(dark
+                ? "background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #131f3c,stop:.46 #30294e,stop:.47 #19213d,stop:1 #513c62);"
+                : "background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #f3e8fb,stop:.46 #ddd9ef,stop:.47 #d5e6fa,stop:1 #f9f2e9);");
+            const bool menuPreview = app.arguments().contains("--quick-menu");
+            backdrop.resize(420, menuPreview ? 525 : 235); backdrop.move(pet->screen()->availableGeometry().center() - backdrop.rect().center());
+            backdrop.show(); backdrop.raise(); backdrop.activateWindow();
+            // Simulate hover only; keep the real silhouette from the renderer.
+            const auto originalAnchor = actor->anchorChanged;
+            actor->anchorChanged = [originalAnchor](QRect bounds, qreal centerX, bool) { originalAnchor(bounds, centerX, true); };
+            pet->move(QPoint(backdrop.geometry().center().x() - pet->width() / 2, backdrop.y() - 22));
+            pet->raise();
+            QEventLoop settle; QTimer::singleShot(400, &settle, &QEventLoop::quit); settle.exec();
+            auto* quick = visible("petQuickActions");
+            check(quick, "pet hover did not show quick controls");
+            if (app.arguments().contains("--flutter-preview")) quick->findChild<QPushButton*>("petFlutter")->click();
+            if (app.arguments().contains("--hover-more-preview")) {
+                auto* more = quick->findChild<QPushButton*>("petMore");
+                more->setAttribute(Qt::WA_UnderMouse);
+                more->update();
+            }
+            if (menuPreview) {
+                quick->findChild<QPushButton*>("petMore")->click();
+                auto* popup = visible("bestieActionMenu");
+                check(popup && qAbs(popup->geometry().center().x() - quick->geometry().center().x()) <= 2,
+                      "overflow menu was not centered under the quick actions");
+            }
+            if (app.arguments().contains("--composer-preview")) {
+                quick->findChild<QPushButton*>("petStartTyping")->click(); app.processEvents();
+                auto* panel = visible("petConversation");
+                check(panel && panel->grab().save(app.arguments().at(capture + 1)), "composer capture failed");
+                return 0;
+            }
+            QTimer::singleShot(220, &settle, &QEventLoop::quit); settle.exec();
+            const auto area = backdrop.geometry().adjusted(2, 2, -2, -2);
+            const auto region = QString("-R%1,%2,%3,%4").arg(area.x()).arg(area.y()).arg(area.width()).arg(area.height());
+            const int result = QProcess::execute("/usr/sbin/screencapture", {"-x", region, app.arguments().at(capture + 1)});
+            return result;
+        }
+        if (const auto at = app.arguments().indexOf("--live-local-composer"); at >= 0 && at + 2 < app.arguments().size()) {
+            catalog.setEnabled({"bestie.builtin-voicestudio", "1.0.0"}, false);
+            desktop.testRefreshBindings();
+            desktop.testSetLocalFiles(app.arguments().at(at + 1), app.arguments().at(at + 2));
+            desktop.testHover(pet->geometry(), pet->x() + pet->width() / 2.);
+            visible("petQuickActions")->findChild<QPushButton*>("petStartTyping")->click();
+            auto* panel = visible("petConversation");
+            check(panel, "live composer missing");
+            panel->findChild<QPlainTextEdit*>("petDraft")->setPlainText("你好，简单打个招呼。");
+            panel->findChild<QPushButton*>("petSend")->click();
+            QEventLoop loop;
+            QTimer probe;
+            bool replied = false;
+            QObject::connect(&probe, &QTimer::timeout, &loop, [&] {
+                for (auto* label : panel->findChildren<QLabel*>()) {
+                    if (label->isVisible() && label->text() == "回复来源：仅本机") { replied = true; loop.quit(); return; }
+                    if (label->objectName() == "petFeedback" && label->isVisible()) { loop.quit(); return; }
+                }
+            });
+            probe.start(25);
+            QTimer::singleShot(46000, &loop, &QEventLoop::quit); loop.exec();
+            check(replied, "the synthetic message did not receive a local reply in the composer");
+            return 0;
+        }
+        desktop.testHover(pet->geometry().adjusted(36, 16, -16, -16), pet->x() + pet->width() / 2.);
+        auto* quick = visible("petQuickActions");
+        check(quick && quick->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus) &&
+              quick->testAttribute(Qt::WA_TranslucentBackground), "quick actions are missing or steal focus");
+        checkSpaces(quick);
+        check(qAbs(quick->x() + quick->width() / 2. - pet->x() - pet->width() / 2.) <= 1.,
+              "quick actions followed the asymmetric silhouette instead of the body");
+        auto* quickFlutter = quick->findChild<QPushButton*>("petFlutter");
+        const QRect edge = pet->screen()->availableGeometry();
+        desktop.testHover(QRect(edge.center().x() - 40, edge.bottom() - 79, 80, 80), edge.center().x());
+        check(edge.contains(quick->geometry()) && quick->geometry().center().y() < edge.bottom() - 79, "quick bar did not flip at the bottom edge");
+        desktop.testHover(pet->geometry().adjusted(16, 16, -16, -16), pet->x() + pet->width() / 2.);
+        check(quickFlutter && quickFlutter->isVisible(), "flutter unavailable in quick actions");
+        quickFlutter->click();
+        check(actor->earsOpen() && quickFlutter->isChecked(), "quick action did not start flutter");
+        const auto flutterFrame = pet->grab().toImage();
+        QEventLoop flutterLoop;
+        QTimer::singleShot(340, &flutterLoop, &QEventLoop::quit); flutterLoop.exec();
+        check(pet->grab().toImage() != flutterFrame, "flutter did not update the pet frame");
+        quickFlutter->click();
+        check(!actor->earsOpen(), "quick action did not stop flutter");
+        auto* quickType = quick->findChild<QPushButton*>("petStartTyping");
+        check(quickType, "quick actions are missing typing");
+        quickType->click(); app.processEvents();
+        check(visible("petConversation") && !visible("chatWindow"), "quick typing did not open an anchored composer");
+        checkSpaces(visible("petConversation"));
+        visible("petConversation")->findChild<QPushButton*>("petClose")->click();
+        const auto initialPosition = pet->pos();
+        const auto front = pet->grab().toImage();
+        sendDrag(QPoint(110, 2), Qt::ShiftModifier);
+        check(pet->pos() == initialPosition && pet->grab().toImage() != front && !visible("chatWindow"),
+              "orbit did not turn the model in place");
+        actor->resetView();
+        sendDrag(QPoint(-24, -18), Qt::NoModifier);
+        check(pet->pos() == initialPosition + QPoint(-24, -18) && !visible("chatWindow"), "drag did not move the pet");
+        actor->setRoaming(true);
+        const auto beforeRoam = pet->pos();
+        QEventLoop roamLoop;
+        QTimer::singleShot(170, &roamLoop, &QEventLoop::quit);
+        roamLoop.exec();
+        check(actor->roaming() && pet->pos() != beforeRoam, "screen roaming did not move the displayed window");
+        actor->setRoaming(false);
+        actor->resetView();
         const auto global = pet->mapToGlobal(local.toPoint());
         QMouseEvent right(QEvent::MouseButtonRelease, local, global, Qt::RightButton, Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(pet, &right);
@@ -1193,19 +1594,149 @@ int main(int argc, char** argv) {
         QMenu* menu = nullptr;
         for (auto* widget : app.topLevelWidgets()) if (auto* m = qobject_cast<QMenu*>(widget); m && m->isVisible()) menu = m;
         check(menu != nullptr, "right-click did not expose the pet menu");
+        const auto menuActions = menu->actions();
+        const auto findAction = [&](const QString& text) {
+            return std::find_if(menuActions.begin(), menuActions.end(), [&](const auto* action) { return action->text() == text; });
+        };
+        const auto callAction = findAction("通话"), typingAction = findAction("打字"), ears = findAction("扇动耳片");
+        check(ears != menuActions.end() && callAction < typingAction && typingAction < ears && (*ears)->isCheckable(),
+              "menu buried conversation or the supported flutter action");
         for (auto* action : menu->actions()) if (action->text() == "插件…") { action->trigger(); break; }
         menu->close(); app.processEvents();
         auto* settings = visible("settingsWindow");
         check(settings && !visible("chatWindow"), "plugins must open settings, not chat");
-        auto* tab = settings->findChild<QTabWidget*>();
-        auto* list = settings->findChild<QTreeWidget*>("installedPlugins");
-        check(tab && tab->currentWidget()->objectName() == "pluginPage" && list && list->topLevelItemCount() == 12, "inventory missing or wrong page");
-        if (argc == 2) settings->grab().save(QString::fromLocal8Bit(argv[1]));
+        auto* tab = settings->findChild<QStackedWidget*>("settingsPages");
+        auto* cards = settings->findChild<QWidget*>("pluginCards");
+        auto* filter = settings->findChild<QComboBox*>("pluginFilter");
+        auto* search = settings->findChild<QLineEdit*>("pluginSearch");
+        auto* nav = settings->findChild<QListWidget*>("settingsNavigation");
+        auto* market = settings->findChild<QPushButton*>("discoverPlugins");
+        auto* library = settings->findChild<QPushButton*>("myPlugins");
+        check(tab && tab->currentWidget()->objectName() == "pluginPage" && cards && filter && search && nav && market && library,
+              "missing market views or filters");
+        const auto countCards = [&] { return cards->findChildren<QWidget*>("pluginCard", Qt::FindDirectChildrenOnly).size(); };
+        check(countCards() == 13 && !catalog.bound("codex"), "discovery should include optional plugins without activating them");
+        filter->showPopup(); app.processEvents();
+        auto* choiceList = filter->view();
+        check(choiceList->isVisible() && choiceList->window()->geometry().top() >= filter->mapToGlobal(filter->rect().bottomLeft()).y() - 1,
+              "choice popup overlapped its trigger despite room below");
+        QKeyEvent dismissChoice(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(choiceList, &dismissChoice); app.processEvents();
+        check(!choiceList->isVisible() && filter->currentIndex() == 0, "Escape changed or failed to close the choice");
+        library->click();
+        check(countCards() == 10, "library included plugins that had not been added");
+        market->click(); filter->setCurrentIndex(filter->findText("外观"));
+        check(countCards() == 2, "category filter mixed plugin types");
+        filter->setCurrentIndex(0); search->setText("Codex 连接器");
+        check(countCards() == 1, "search did not filter to the connector");
+        auto* details = cards->findChild<QPushButton*>();
+        check(details && details->accessibleName() == "查看 Codex 连接器", "search returned the wrong plugin");
+        details->click();
+        auto* add = settings->findChild<QPushButton*>("pluginAction");
+        check(add && add->text() == "添加", "optional connector missing add action");
+        if (!app.arguments().contains("--capture-settings")) {
+            add->click(); app.processEvents();
+            auto* enable = settings->findChild<QPushButton*>("pluginAction");
+            check(enable && enable->text() == "启用" && !catalog.bound("codex"), "adding the connector also enabled it");
+        }
+        auto* back = settings->findChild<QPushButton*>("pluginBack");
+        check(back, "detail missing return path"); back->click();
+        search->setText("无匹配插件abc"); check(countCards() == 0, "invalid search left plugin cards");
+        search->clear();
+        nav->setCurrentRow(3);
+        check(tab->currentWidget()->objectName() == "privacySettings", "sidebar failed to open privacy");
+        nav->setCurrentRow(1);
+        const auto args = app.arguments();
+        if (const auto capture = args.indexOf("--capture-voice-choice"); capture >= 0) {
+            nav->setCurrentRow(2);
+            actor->hide();
+            settings->move(tab->screen()->availableGeometry().topLeft() + QPoint(35, 50));
+            settings->raise(); settings->activateWindow();
+            desktop.testVoiceChoices();
+            auto* box = settings->findChild<QComboBox*>(args.contains("--dictation-choice") ? "dictationModel" : "voiceProfile");
+            app.processEvents(); box->showPopup();
+            QEventLoop settle; QTimer::singleShot(400, &settle, &QEventLoop::quit); settle.exec();
+            auto target = tab->currentWidget()->mapToGlobal(QPoint(13, 8));
+            const auto region = QString("-R%1,%2,%3,%4").arg(target.x()).arg(target.y()).arg(tab->width() - 22).arg(295);
+            return QProcess::execute("/usr/sbin/screencapture", {"-x", region, args.at(capture + 1)});
+        }
+        if (const auto capture = args.indexOf("--capture-settings"); capture >= 0 && capture + 1 < args.size()) {
+            const QDir destination(args.at(capture + 1));
+            const QStringList pages{"general", "plugins", "voice", "privacy"};
+            for (int i = 0; i < pages.size(); ++i) {
+                nav->setCurrentRow(i); app.processEvents();
+                const auto variant = args.contains("--dark-preview") ? "-dark" : "";
+                check(settings->grab().save(destination.filePath("bestie-settings-" + pages[i] + variant + ".png")), "capture failed");
+            }
+            return 0;
+        }
         settings->close();
         QMouseEvent leftDown(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
         QMouseEvent leftUp(QEvent::MouseButtonRelease, local, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(pet, &leftDown); QApplication::sendEvent(pet, &leftUp); app.processEvents();
-        check(visible("chatWindow") && !visible("settingsWindow") && !desktop.findChild<QComboBox*>(), "chat should not contain settings");
+        check(!visible("chatWindow") && !visible("petConversation") && !visible("settingsWindow"), "touch opened an input window");
+        const auto menuAction = [&](QString label) {
+            QApplication::sendEvent(pet, &right); app.processEvents();
+            for (auto* widget : app.topLevelWidgets()) {
+                auto* popup = qobject_cast<QMenu*>(widget);
+                if (!popup || !popup->isVisible()) continue;
+                for (auto* action : popup->actions()) {
+                    if (action->isVisible() && action->text() == label) { popup->close(); action->trigger(); app.processEvents(); return true; }
+                }
+                popup->close(); break;
+            }
+            return false;
+        };
+        check(menuAction("扇动耳片") && actor->earsOpen(), "menu could not start flutter");
+        const bp::Package motionPackage{"bestie.builtin-avatar-motion", "1.0.0"};
+        catalog.setEnabled(motionPackage, false); app.processEvents();
+        check(!actor->earsOpen() && quickFlutter->isHidden() && !menuAction("扇动耳片"), "motion revocation left flutter active");
+        check(menuAction("管理角色动作…") && visible("settingsWindow"), "disabled motion had no recovery entry");
+        QPushButton* enableMotion = nullptr;
+        for (auto* button : settings->findChildren<QPushButton*>("pluginAction")) if (button->isVisible()) enableMotion = button;
+        check(enableMotion && enableMotion->isVisible() && enableMotion->text() == "启用", "motion recovery opened the wrong page");
+        check(!catalog.bound("motion"), "visiting recovery enabled motion without a user action");
+        enableMotion->click(); app.processEvents(); settings->close();
+        check(catalog.bound("motion").has_value() && menuAction("扇动耳片") && actor->earsOpen() && menuAction("扇动耳片") && !actor->earsOpen(), "menu could not toggle restored flutter");
+        check(menuAction("打字"), "typing unavailable from the pet menu");
+        auto* composer = visible("petConversation");
+        auto* draft = composer ? composer->findChild<QPlainTextEdit*>("petDraft") : nullptr;
+        check(draft && !visible("chatWindow"), "typing did not open the anchored composer");
+        draft->setPlainText("合成草稿");
+        composer->findChild<QPushButton*>("petSend")->click(); app.processEvents();
+        auto* feedback = composer->findChild<QLabel*>("petFeedback");
+        check(draft->isVisible() && draft->toPlainText() == "合成草稿" && feedback->isVisible() && feedback->text().contains("本机回复模型"),
+              "missing model erased the draft or hid the reason for rejection");
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(draft, &escape);
+        check(!composer->isVisible() && menuAction("打字") && draft->toPlainText() == "合成草稿", "closing the composer discarded the draft");
+        QApplication::sendEvent(draft, &escape);
+        desktop.testLateReply(); app.processEvents();
+        check(!visible("petConversation"), "a late reply reopened the dismissed surface");
+        check(!desktop.testApproveCallReplySource() && visible("petConversation") && feedback->isVisible() &&
+              feedback->text().contains("本机回复模型") && !visible("petCallIndicator"), "blocked call did not explain the missing reply model");
+        composer->findChild<QPushButton*>("petClose")->click();
+        desktop.testCallState(); app.processEvents();
+        check(visible("petCallIndicator") && !visible("petConversation") && !visible("chatWindow"), "call opened a conversation panel");
+        checkSpaces(visible("petCallIndicator"));
+        check(menuAction("静音") && menuAction("挂断") && !visible("petCallIndicator"), "mute or hang-up missing from the call menu");
+        desktop.testCallState(); pet->hide(); app.processEvents();
+        check(!visible("petCallIndicator"), "hiding the pet left the call active");
+        pet->show(); app.processEvents();
+        check(!visible("petCallIndicator"), "showing the pet revived the old call");
+        checkSpaces(pet);
+        desktop.testReply(); app.processEvents();
+        check(visible("petConversation") && menuAction("对话历史…") && visible("chatWindow"), "reply or explicit history entry missing");
+        desktop.close();
+        const bp::Package interactionPackage{"bestie.builtin-pet-interaction", "1.0.0"};
+        desktop.testCallState();
+        catalog.setEnabled(interactionPackage, false); app.processEvents();
+        check(!visible("petConversation") && !visible("petCallIndicator") && !menuAction("打字"), "interaction revocation left an active surface");
+        catalog.setEnabled(interactionPackage, true);
+        desktop.testRefreshBindings();
+        if (app.arguments().contains("--pet-only")) return 0;
+        const bp::Package codexPackage{"bestie.builtin-codex-bridge", "1.0.0"};
+        catalog.setEnabled(codexPackage, true); desktop.testRefreshBindings();
         for (auto permission : {st::SystemPermission::microphone, st::SystemPermission::screen}) {
             bool hasSettings = false;
             QTimer::singleShot(0, &desktop, [&] {
@@ -1227,10 +1758,9 @@ int main(int argc, char** argv) {
         catalog.setEnabled(sensePackage, false);
         catalog.setEnabled(voicePackage, false);
         desktop.testRefreshBindings();
-        auto* mic = desktop.findChild<QPushButton*>("voiceConversation");
         auto* chatStatus = desktop.findChild<QLabel*>("chatStatus");
-        check(mic && chatStatus && mic->isEnabled(), "missing ASR diagnostics entry point");
-        mic->click(); app.processEvents();
+        check(chatStatus, "missing ASR diagnostics status");
+        desktop.testStartCall(); app.processEvents();
         const bool hasVad = st::Dictation::speechDetectionAvailable();
         check(visible("settingsWindow") && tab->currentIndex() == (hasVad ? 1 : 2) &&
               chatStatus->text().contains(hasVad ? "听写插件" : "人声检测"), "unavailable ASR did not explain how to recover");
@@ -1371,6 +1901,7 @@ int main(int argc, char** argv) {
         check(!visible("desktopMarkdownConsent") && markdownResult && !markdownResult->isEmpty() &&
               !QFileInfo::exists(dir.filePath("未确认.md")), "revoked Markdown capability wrote a file");
         const bp::Package diagPackage{"bestie.builtin-system-diagnostic", "1.0.0"};
+        catalog.installOfficial(diagPackage);
         catalog.setEnabled(diagPackage, true);
         desktop.testRefreshBindings();
         std::optional<QString> diagResult;
@@ -1399,6 +1930,14 @@ int main(int argc, char** argv) {
         bp::Runtime runtime(registry);
         st::Catalog catalog(registry, runtime);
         catalog.bootstrap();
+        // Earlier builds enabled the connector on first launch. Retire that
+        // default unless this profile explicitly chose it in the marketplace.
+        QSettings settings;
+        if (!settings.value("optInReplyPluginsV1", false).toBool()) {
+            if (settings.value("replySource").toString() != "codex" && catalog.bound("codex"))
+                catalog.setEnabled({"bestie.builtin-codex-bridge", "1.0.0"}, false);
+            settings.setValue("optInReplyPluginsV1", true);
+        }
         Desktop desktop(runtime, catalog, base);
         app.setQuitOnLastWindowClosed(false);
         desktop.startDesktop();

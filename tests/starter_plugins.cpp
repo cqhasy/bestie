@@ -20,10 +20,25 @@ void check(bool ok, const char* failure) { if (!ok) throw std::runtime_error(fai
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     try {
-        if (argc == 3 && std::string_view(argv[1]) == "--render-avatar") {
-            QImage image(480, 600, QImage::Format_ARGB32_Premultiplied);
+        if (argc >= 3 && argc <= 5 && std::string_view(argv[1]) == "--render-avatar") {
+            QImage image(st::avatarCanvasSize * 2, st::avatarCanvasSize * 2, QImage::Format_ARGB32_Premultiplied);
             image.fill(QColor("#ebf3e9"));
-            { QPainter painter(&image); painter.scale(2, 2); st::drawAvatar(painter, st::motion(st::AvatarAction::greet, .3)); }
+            const auto name = argc >= 4 ? QString::fromLocal8Bit(argv[3]) : QStringLiteral("idle");
+            auto pose = st::Pose{};
+            st::AvatarView view;
+            if (name == "greet") pose = st::motion(st::AvatarAction::greet, .3);
+            else if (name == "open" || name == "side") pose.earLeft = pose.earRight = 1;
+            else if (name == "speaking") pose = st::motion(st::AvatarAction::speaking, .12);
+            else if (name == "flutter" && argc == 5) {
+                bool valid;
+                const auto seconds = QString::fromLocal8Bit(argv[4]).toDouble(&valid);
+                if (!valid) return 1;
+                st::flutterEars(pose, seconds, 1);
+                view.yaw = -36;
+            } else if (name == "closed-side") view.yaw = -36;
+            else if (name != "idle") return 1;
+            if (name == "side") view.yaw = -36;
+            { QPainter painter(&image); painter.scale(2, 2); st::drawAvatar(painter, pose, view); }
             return image.save(QString::fromLocal8Bit(argv[2])) ? 0 : 1;
         }
         if (argc == 4 && std::string_view(argv[1]) == "--live-local") {
@@ -311,9 +326,16 @@ int main(int argc, char** argv) {
         bp::Runtime runtime(registry);
         st::Catalog catalog(registry, runtime);
         catalog.bootstrap();
-        for (auto slot : {"store", "codex", "offline", "voice", "sensevoice", "screen", "computer", "markdown", "avatar", "motion"}) check(catalog.bound(slot).has_value(), "starter slot unavailable");
+        for (auto slot : {"store", "offline", "voice", "sensevoice", "screen", "computer", "markdown", "avatar", "motion"}) check(catalog.bound(slot).has_value(), "starter slot unavailable");
+        const bp::Package codexPackage{"bestie.builtin-codex-bridge", "1.0.0"};
+        check(!catalog.bound("codex") && catalog.inventory().size() == 10 && catalog.discover().size() == 13,
+              "fresh setup installed optional connectors or did not offer them for discovery");
+        catalog.installOfficial(codexPackage);
+        check(!catalog.bound("codex"), "marketplace install unexpectedly activated a connector");
+        catalog.setEnabled(codexPackage, true);
         const bp::Package shellPackage{"bestie.builtin-codex-shell", "1.0.0"};
         check(!catalog.bound("shell"), "the shell capability should start disabled");
+        catalog.installOfficial(shellPackage);
         catalog.setEnabled(shellPackage, true);
         const auto shellTicket = catalog.bound("shell");
         check(shellTicket.has_value(), "the shell capability did not bind");
@@ -322,6 +344,7 @@ int main(int argc, char** argv) {
         check(!catalog.bound("shell") && !runtime.publish(*shellTicket, [] {}), "shell opt-out or revocation did not persist");
         const bp::Package diagPackage{"bestie.builtin-system-diagnostic", "1.0.0"};
         check(!catalog.bound("diagnostic"), "new diagnostic permission should be opt-in");
+        catalog.installOfficial(diagPackage);
         catalog.setEnabled(diagPackage, true);
         const auto diagnosticTicket = catalog.bound("diagnostic");
         check(diagnosticTicket.has_value(), "could not enable diagnostics");
@@ -332,7 +355,7 @@ int main(int argc, char** argv) {
         const bp::Package motionPackage{"bestie.builtin-avatar-motion", "1.0.0"};
         const auto oldAvatar = catalog.bound("avatar").value();
         const auto oldCodex = catalog.bound("codex").value();
-        check(catalog.inventory().size() == 12 && catalog.stopImpact(avatarPackage) == QStringList{"角色动作"},
+        check(catalog.inventory().size() == 13 && catalog.stopImpact(avatarPackage) == QStringList{"角色动作"},
               "inventory or dependency impact not derived from registry");
         catalog.setEnabled(avatarPackage, false);
         check(!catalog.bound("avatar") && !catalog.bound("motion") && !runtime.publish(oldAvatar, [] {}) && runtime.publish(oldCodex, [] {}),
@@ -363,7 +386,7 @@ int main(int argc, char** argv) {
         check(st::speechClauses("**你好，朋友！**」 再见。 尾句") == QStringList{"你好，朋友！」", "再见。", "尾句"},
               "speech was split at a comma or before a closing quote");
         const auto action = st::parseAvatarAction({{"action", "wave"}});
-        check(action && !st::parseAvatarAction({{"action", "click"}}) && st::motion(*action, .1).elbow != st::motion(*action, .2).elbow, "typed rig motion mismatch");
+        check(action && !st::parseAvatarAction({{"action", "click"}}) && st::motion(*action, .1).lift != st::motion(*action, .2).lift, "typed rig motion mismatch");
         QString cue = "BESTIE_ACTION: wave\nhello";
         check(st::takeAvatarCue(cue) == st::AvatarAction::greet && cue == "hello", "model action cue was not separated from speech");
         cue = "BESTIE_ACTION: open terminal\nhello";
@@ -385,10 +408,60 @@ int main(int argc, char** argv) {
         dense.fill(Qt::white);
         check(QImage::fromData(st::encodeScreenImage(dense), "JPEG").size() == dense.size(),
               "an ordinary screen within the budget lost resolution needlessly");
-        QImage image(240, 300, QImage::Format_ARGB32_Premultiplied);
-        image.fill(Qt::transparent);
-        { QPainter paint(&image); st::drawAvatar(paint, st::motion(*action, .2)); }
-        check(image.pixelColor(120, 69).alpha() > 0 && image.pixelColor(0, 0).alpha() == 0, "avatar layers did not render");
+        const auto rest = st::renderAvatar({});
+        check(!rest.isNull() && rest.pixelColor(rest.rect().center()).alpha() > 0 && rest.pixelColor(0, 0).alpha() == 0,
+              "3D avatar lost body or transparency");
+        const int mid = rest.width() / 2;
+        st::Pose opened; opened.earLeft = 1;
+        const auto left = st::renderAvatar(opened);
+        opened.earLeft = 0; opened.earRight = 1;
+        const auto right = st::renderAvatar(opened);
+        const QRect leftHalf(0, 0, mid, mid), rightHalf(mid, 0, mid, mid), lower(0, mid, mid * 2, mid);
+        check(rest.copy(leftHalf) != left.copy(leftHalf) && rest.copy(rightHalf) == left.copy(rightHalf) &&
+              rest.copy(leftHalf) == right.copy(leftHalf) && rest.copy(rightHalf) != right.copy(rightHalf),
+              "upper caps must move on independent mirrored hinges");
+        check(rest.copy(lower) == left.copy(lower) && rest.copy(lower) == right.copy(lower),
+              "opening an ear moved a lower cover");
+        st::Pose upstroke, recovery;
+        st::flutterEars(upstroke, .18, 1);
+        st::flutterEars(recovery, .48, 1);
+        check(upstroke.earLeft > recovery.earLeft + .30 && upstroke.earLeft == upstroke.earRight &&
+              recovery.earLeft == recovery.earRight && st::renderAvatar(upstroke) != st::renderAvatar(recovery),
+              "flutter locked upright or lost synchronization");
+        const auto clearBorder = [](const QImage& frame) {
+            constexpr int padding = 4;
+            if (frame.isNull()) return false;
+            for (int y = 0; y < frame.height(); ++y) {
+                const auto* pixels = reinterpret_cast<const QRgb*>(frame.constScanLine(y));
+                for (int x = 0; x < frame.width(); ++x) {
+                    if (x == padding && y >= padding && y < frame.height() - padding) x = frame.width() - padding;
+                    if (qAlpha(pixels[x])) return false;
+                }
+            }
+            return true;
+        };
+        for (const qreal pitch : {-85., -42., 0., 42., 85.}) {
+            for (int yaw = -180; yaw < 180; yaw += 30) {
+                st::AvatarView view; view.yaw = yaw; view.pitch = pitch;
+                st::Pose flap;
+                flap.earLeft = flap.earRight = yaw % 60 ? .53 : 1.;
+                flap.lift = .16;
+                flap.squash = yaw % 60 ? -.16 : .10;
+                check(clearBorder(st::renderAvatar(flap, view)), "an ear or its outline reached the raster boundary during orbit");
+            }
+        }
+        const auto folded = st::motion(st::AvatarAction::greet, 1.85);
+        check(folded.earLeft == 0 && folded.earRight == 0, "greeting did not fold both ears back");
+        st::Pose dim; dim.eyeGlow = 0;
+        st::AvatarView rear; rear.yaw = 180;
+        check(rest != st::renderAvatar(dim) && st::renderAvatar(dim, rear) == st::renderAvatar({}, rear) && rest != st::renderAvatar({}, rear),
+              "emissive eyes ignored activity or leaked through the rotated shell");
+        st::AvatarRoam roam;
+        roam.position = QPointF(1, 40);
+        roam.advance(QRectF(0, 0, 100, 100), 1, .1);
+        check(roam.position.x() == 0 && roam.velocity.x() > 0 && !roam.rolling.isIdentity(), "roaming did not roll or rebound at an edge");
+        roam.advance(QRectF(0, 0, 100, 100), 1, .1);
+        check(roam.position.x() > 0 && roam.position.y() < 40, "roaming did not continue across both axes");
 
         st::CodexBridge codex;
         auto run = [&](QString prompt, QByteArray approvedImage = {}, st::CodexBridge::ObserveScreen observe = {}, st::CodexBridge::OpenApp open = {}, st::CodexBridge::Diagnose diagnose = {}, st::CodexBridge::Delta delta = {}, st::CodexBridge::OpenUrl openPage = {}, st::CodexBridge::CreateMarkdown markdown = {}, st::CodexBridge::RunShell shell = {}) {

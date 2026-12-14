@@ -7,6 +7,9 @@
 #include <QObject>
 #include <QString>
 #include <QList>
+#include <QPointF>
+#include <QQuaternion>
+#include <QRectF>
 #include <QUrl>
 
 class QPainter;
@@ -22,10 +25,12 @@ public:
         plugin::InstalledPackage installed;
         QString name, group, description;
         std::vector<plugin::Binding> bindings;
-        bool builtin{}, running{};
+        bool builtin{}, running{}, registered{true};
     };
     void bootstrap();
     [[nodiscard]] std::vector<PluginInfo> inventory() const;
+    [[nodiscard]] std::vector<PluginInfo> discover() const;
+    void installOfficial(const plugin::Package&);
     [[nodiscard]] QStringList stopImpact(const plugin::Package&) const;
     void setEnabled(const plugin::Package&, bool enabled);
     plugin::Package importArchive(std::span<const std::byte>);
@@ -188,12 +193,30 @@ private:
 };
 QStringList speechClauses(QString text);
 
-struct Pose { qreal head{}, shoulder{}, elbow{}, eyes{}, blink{}, mouth{}; };
-enum class AvatarAction { neutral, greet, think, speaking };
+struct Pose {
+    qreal yaw{}, pitch{}, roll{}, lift{}, squash{};
+    qreal lookX{}, lookY{}, blinkLeft{}, blinkRight{}, earLeft{}, earRight{};
+    qreal eyeGlow{.72};
+};
+enum class AvatarAction { neutral, touch, greet, think, speaking };
 Pose motion(AvatarAction action, qreal seconds);
+void flutterEars(Pose& pose, qreal seconds, qreal spread);
 std::optional<AvatarAction> parseAvatarAction(const QJsonObject& command);
 std::optional<AvatarAction> takeAvatarCue(QString& body);
-void drawAvatar(QPainter& painter, const Pose& pose);
+struct AvatarView {
+    qreal yaw{}, pitch{};
+    QQuaternion rolling;
+};
+inline constexpr qreal avatarBallRadius = 80;
+inline constexpr int avatarCanvasSize = 384;
+QImage renderAvatar(const Pose& pose, const AvatarView& view = {}, QPointF* bodyCenter = nullptr);
+void drawAvatar(QPainter& painter, const Pose& pose, const AvatarView& view = {});
+struct AvatarRoam {
+    QPointF position;
+    QPointF velocity{-66, -37};
+    QQuaternion rolling;
+    void advance(const QRectF& limits, qreal scale, qreal seconds);
+};
 enum class SystemPermission { microphone, screen };
 bool openPrivacySettings(SystemPermission permission);
 struct ScreenCapture {

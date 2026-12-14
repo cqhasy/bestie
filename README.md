@@ -32,6 +32,7 @@ build/bestie-pluginctl "$work/host.db" compact
 - [插件架构与生命周期](docs/plugin-architecture.md)：持久层、运行层、分享平台、权限及磁盘配额。
 - [插件安装、换装与卸载](docs/plugin-management.md)：统一包规范、跨层组合、依赖、更新回滚和空间回收。
 - [外观包与动作接口草案](docs/appearance-package.md)：外观标准、导入校验、部件替换及 AI 动作。
+- [桌宠交互：竞品调研与首版产品规范](docs/desktop-pet-interaction.md)：就近对话、手势、角色专属动作和双端验收。
 - [跨平台桌面技术选型](docs/desktop-stack.md)：推荐技术栈、两端原生适配和真机验证计划。
 - [本机听写插件](docs/local-asr.md)：SenseVoiceSmall 与旧方案的对照、安装、停用与空间回收。
 - [原型交接与踩坑记录](docs/prototype-handoff.md)：已跑通的源码路径、各模块入口和回归用例。涉及对话、语音、离线回退或记忆的改动，开发前先读这一份。
